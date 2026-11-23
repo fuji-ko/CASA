@@ -1,5 +1,6 @@
 import sys
 import numpy as np
+from pathlib import Path
 from copy import deepcopy
 from contextlib import nullcontext
 import torch
@@ -17,6 +18,9 @@ from configs import AudioModelConfig, VideoModelConfig, MultimodalModelConfig, B
 from huggingface_hub import hf_hub_download
 from event_base_f1 import *
 from architecture import *
+sys.path.append("/work/abelab5/k_fuji/SSL_Interface")
+from SSL_Interface.interfaces.hconvInterface import HierarchicalConvInterface
+from SSL_Interface.configs import HierarchicalConvInterfaceConfig
 
 ARCHITECTURES = {
     "lstm_singlehead": LSTMSingleHead,
@@ -368,6 +372,7 @@ class Sep28kAudioClassificationModule(BaseModule):
         super().__init__(config)
         self.feature_extractor = config.feature_extractor
         self.classification_task = config.classification_task
+        self.fusion_extractor_output = config.fusion_extractor_output
 
         # Load pre-trained feature_extractor model
         if self.feature_extractor == "wav2vec2":
@@ -628,6 +633,7 @@ class FrameLevelAudioClassificationModule(BaseModule):
         self.iou_threshold = config.iou_threshold
         self.do_median_filter = config.do_median_filter
         self.classification_task = config.classification_task
+        self.fusion_extractor_output = config.fusion_extractor_output
         
         # Load pre-trained feature_extractor model
         if self.feature_extractor == "wav2vec2":
@@ -642,24 +648,30 @@ class FrameLevelAudioClassificationModule(BaseModule):
             print("used of whisper")
         else:
             raise ValueError(f"Undefined feature_extractor: {self.feature_extractor}")
+
+        # Get hidden size from config
+        hidden_size = self.backbone.config.hidden_size
+        
+        # Initialized Hconv interface
+        if self.fusion_extractor_output == "hconv":
+            num_layers = self.backbone.config.num_hidden_layers + 1 # なぜ+1するのだろうか
+            
+            self.hconv = HierarchicalConvInterface(
+                HierarchicalConvInterfaceConfig(
+                    upstream_layer_num=num_layers,
+                    upstream_feat_dim=hidden_size,
+                    conv_kernel_size=3,
+                    conv_kernel_stride=2,
+                    output_dim=hidden_size,
+                    normalize=True,
+                )
+            )
+            
         
         # Load finetuned model 
         if config.finetuned_model_path is not None:
             checkpoint = torch.load(config.finetuned_model_path, map_location="cpu", weights_only=False)
             state = checkpoint["state_dict"]
-            
-        # Extractor解凍
-        #     self.backbone.load_state_dict({
-        #         key.removeprefix("backbone."): value
-        #         for key, value in state.items()
-        #         if key.startswith("backbone.")
-        #     })
-            
-        #     # self.backbone.load_state_dict(checkpoint["wavlm"]) # used AS70
-        #     print("loaded finetuned extractor model.")
-                
-        # Get hidden size from config
-        hidden_size = self.backbone.config.hidden_size
         
         # Freeze feature extractor if needed
         if config.freeze_feature_extractor:
@@ -895,7 +907,14 @@ class FrameLevelAudioClassificationModule(BaseModule):
                 attention_mask=attention_mask,
                 output_hidden_states=True,
             )
-            hidden_states = outputs.last_hidden_state  # (B, T, D)
+            if self.fusion_extractor_output == "last_layer":
+                # last_layerの場合，extractorの最終層のtransformerからの出力を採用
+                hidden_states = outputs.last_hidden_state  # (B, T, D)
+                
+            elif self.fusion_extractor_output == "hconv":
+                # 全出力をhcovを用いて1出力に統合
+                stacked_hs = torch.stack(outputs.hidden_states, dim=0) # L*(B,T,D)のタプル -> (L, B, T, D)
+                hidden_states = self.hconv(stacked_hs) # (B, T, D)
         
         logits = self.prediction_model(hidden_states)
         
@@ -905,6 +924,15 @@ class FrameLevelAudioClassificationModule(BaseModule):
             "hidden_states": outputs.hidden_states
         }
 
+    # WavLMのパラメータが凍結されている場合，WavLMをevalモードにする
+    def train(self, mode=True):
+        super().train(mode)
+        
+        if not any(p.requires_grad for p in self.backbone.parameters()):
+            self.backbone.eval()
+            
+        return self
+    
     def _prepare_batch(self, batch) -> Tuple[Dict[str, torch.Tensor], torch.Tensor]:
         """Prepare audio inputs and labels from batch"""
         audio_inputs = batch["audio_inputs"] # (B, 1, T)
@@ -1411,6 +1439,9 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
         
         # 後段の入力次元を一定にする際に使用
         # self.feature_projection = nn.Linear(feature_size, hidden_size)
+
+        # debag
+        print(f"debag: inputed_feature_size: {feature_size}")
             
         # select classification model
         if config.architecture == "ensamble_transformer":
@@ -1441,7 +1472,9 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
         self.train(self.training)
         
     def train(self, mode=True):
-        super().train(mode)
+        # 継承元のtrainをoverrideするとおかしくなるので，直接親を呼び出す
+        # 継承元を呼び出すと，del backboneしているため，errorになる
+        nn.Module.train(self, mode)
         
         if not self.train_fronted:
             self.frontends.eval()
@@ -1763,9 +1796,9 @@ def prep_model(config: TrainingConfig) -> BaseModule:
             config.audio_model_config.label_names = ['P', 'B', 'SR', 'ISR','MUR', 'any'] # 順番が大事
             if config.audio_model_config.architecture.split("_")[0] == "ensamble": # ensambleはarchitectureで指定
                 return EnsambleAudioClassificationModule(config.audio_model_config,
-                                                         binary_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/wavlm_binaryclass_loaded_fintuned_model/checkpoints/stuttering-epoch=08-val_f1=0.00.ckpt",
-                                                         multiclass_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/wavlm_multiclass_loaded_fintuned_model/checkpoints/stuttering-epoch=10-val_f1=0.00.ckpt",
-                                                         multilabel_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/wavlm_multilabel_loaded_fintuned_model/checkpoints/stuttering-epoch=09-val_f1=0.00.ckpt",
+                                                         binary_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/trained_wavlm_projection/wavlm_binaryclass/checkpoints/stuttering-epoch=17-val_f1=0.00.ckpt",
+                                                         multiclass_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/trained_wavlm_projection/wavlm_multiclass_singlehead/checkpoints/stuttering-epoch=20-val_f1=0.00.ckpt",
+                                                         multilabel_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/wavlm_multilabel_change_linear_layer_num/checkpoints/stuttering-epoch=19-val_f1=0.00.ckpt",
                                                          train_fronted=False,
                                                          )
             
