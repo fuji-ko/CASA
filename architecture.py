@@ -48,11 +48,11 @@ class LSTMMultiHead(nn.Module):
         
         for label in self.label_names:
             self.classifier[label] = nn.Sequential(
-                nn.Linear(hidden_size, hidden_size),
-                nn.LayerNorm(hidden_size),
+                nn.Linear(hidden_size, hidden_size // 2),
+                nn.LayerNorm(hidden_size // 2 ),
                 nn.GELU(),
                 nn.Dropout(dropout),
-                nn.Linear(hidden_size, 1)  # Binary classification for each label
+                nn.Linear(hidden_size // 2, 1)  # Binary classification for each label
             )
         
     def forward(self, hidden_states):
