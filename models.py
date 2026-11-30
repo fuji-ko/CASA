@@ -389,6 +389,21 @@ class Sep28kAudioClassificationModule(BaseModule):
 
         # Get hidden size from config
         hidden_size = self.backbone.config.hidden_size
+        
+        # Initialized Hconv interface
+        if self.fusion_extractor_output == "hconv":
+            num_layers = self.backbone.config.num_hidden_layers + 1 # なぜ+1するのだろうか
+            
+            self.hconv = HierarchicalConvInterface(
+                HierarchicalConvInterfaceConfig(
+                    upstream_layer_num=num_layers,
+                    upstream_feat_dim=hidden_size,
+                    conv_kernel_size=3,
+                    conv_kernel_stride=2,
+                    output_dim=hidden_size,
+                    normalize=True,
+                )
+            )
 
         # Freeze feature extractor if needed
         if config.freeze_feature_extractor:
@@ -490,6 +505,15 @@ class Sep28kAudioClassificationModule(BaseModule):
                 output_hidden_states=True,
             )
             hidden_states = outputs.last_hidden_state  # (B, T, D)
+            
+            if self.fusion_extractor_output == "last_layer":
+                # last_layerの場合，extractorの最終層のtransformerからの出力を採用
+                hidden_states = outputs.last_hidden_state  # (B, T, D)
+                
+            elif self.fusion_extractor_output == "hconv":
+                # 全出力をhcovを用いて1出力に統合
+                stacked_hs = torch.stack(outputs.hidden_states, dim=0) # L*(B,T,D)のタプル -> (L, B, T, D)
+                hidden_states = self.hconv(stacked_hs) # (B, T, D)
         
         # classification head
         logits = self.prediction_model(hidden_states) # (B, T, C)
@@ -710,6 +734,7 @@ class FrameLevelAudioClassificationModule(BaseModule):
                     raise ValueError("prediction_modelの重みが見つかりません")
                 
                 # 最終Linear層だけ除外
+                # SEP28kとCASAではlogits次元が異なるため
                 excluded_keys = {
                     "classifier.4.weight",
                     "classifier.4.bias",
@@ -731,6 +756,23 @@ class FrameLevelAudioClassificationModule(BaseModule):
                     or result.unexpected_keys
                 ):
                     raise RuntimeError(f"想定外の重み不一致: {result}")
+
+            
+                # HConvを使用する場合は、その重みも転用する
+                if self.fusion_extractor_output == "hconv":
+                    hconv_state = {
+                        key.removeprefix("hconv."): value
+                        for key, value in state.items()
+                        if key.startswith("hconv.")
+                    }
+
+                    if not hconv_state:
+                        raise ValueError(
+                            "転用元のチェックポイントにHConvの重みが見つかりません"
+                        )
+
+                    self.hconv.load_state_dict(hconv_state, strict=True)
+                
             elif self.classification_task == "multilabel":
                 # stateはbackboneに取得したcheckpoint["state_dict"]を使用
                 self.load_sep28k_multihead_weights(
@@ -847,6 +889,21 @@ class FrameLevelAudioClassificationModule(BaseModule):
                 )
                 
             transfer_state[target_key] = source_value
+
+        # HConvを使用する場合は、その重みも転用する
+        if self.fusion_extractor_output == "hconv":
+            hconv_state = {
+                key.removeprefix("hconv."): value
+                for key, value in checkpoint_state.items()
+                if key.startswith("hconv.")
+            }
+
+            if not hconv_state:
+                raise ValueError(
+                    "転用元のチェックポイントにHConvの重みが見つかりません"
+                )
+
+            self.hconv.load_state_dict(hconv_state, strict=True)
             
         result = prediction_model.load_state_dict(transfer_state,strict=True)
         if result.unexpected_keys:
@@ -1397,6 +1454,31 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
                 if key.startswith("backbone.")
             })
             
+            # 学習済みHConvを読み込む
+            hconv = None
+            if self.fusion_extractor_output == "hconv":
+                hconv = HierarchicalConvInterface(
+                    HierarchicalConvInterfaceConfig(
+                        upstream_layer_num=backbone.config.num_hidden_layers + 1,
+                        upstream_feat_dim=hidden_size,
+                        conv_kernel_size=3,
+                        conv_kernel_stride=2,
+                        output_dim=hidden_size,
+                        normalize=True,
+                    )
+                )
+
+                hconv_state = {
+                    key.removeprefix("hconv."): value
+                    for key, value in state.items()
+                    if key.startswith("hconv.")
+                }
+
+                if not hconv_state:
+                    raise ValueError(f"{name}: HConvの重みがありません: {path}")
+
+                hconv.load_state_dict(hconv_state, strict=True)
+            
             # 保存先と同じ構造で分類器を復元
             classifier = classifier_cls(
                 hidden_size=hidden_size,
@@ -1425,23 +1507,31 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
                     heads[label] = selected
                     feature_size += size
             
-            # 各前段モデルから抽出したモデルを格納
-            self.frontends[name] = nn.ModuleDict({
+            branch = nn.ModuleDict({
                 "backbone": backbone,
                 "lstm": classifier.lstm,
                 "heads": heads
             })
+            
+            if hconv is not None:
+                branch["hconv"] = hconv
+                
+            # 各前段モデルから抽出したモデルを格納
+            self.frontends[name] = branch
             
             del classifier, state, checkpoint
         
         # 元の登録名を削除．extractorはfrontends内で保持される
         del self.backbone
         
+        if hasattr(self, "hconv"):
+            del self.hconv
+        
         # 後段の入力次元を一定にする際に使用
         # self.feature_projection = nn.Linear(feature_size, hidden_size)
 
         # debag
-        print(f"debag: inputed_feature_size: {feature_size}")
+        # print(f"debag: inputed_feature_size: {feature_size}")
             
         # select classification model
         if config.architecture == "ensamble_transformer":
@@ -1494,19 +1584,32 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
             features = []
             
             for branch in self.frontends.values():
+                use_hconv = "hconv" in branch 
+                
                 outputs = branch["backbone"](
                     input_values=input_values,
                     attention_mask=attention_mask,
+                    output_hidden_states=use_hconv,
                     return_dict=True
                 )
                 
-                lstm_features, _ = branch["lstm"](outputs.last_hidden_state)
+                if use_hconv:
+                    stacked_hs = torch.stack(outputs.hidden_states, dim=0)
+                    hidden_states = branch["hconv"](stacked_hs)
+                else:
+                    hidden_states = outputs.last_hidden_state
+                    
+
+                
+                lstm_features, _ = branch["lstm"](hidden_states)
                 # features.append(lstm_feature)
                 
                 for head in branch["heads"].values():
                     features.append(head(lstm_features))
             
             combined_features = torch.cat(features, dim=-1) # (B, T, D*3)
+            print(combined_features.shape)
+            sys.exit()
             
         # features = self.feature_projection(combined_features) # (B, T, 1024)
         
@@ -1796,9 +1899,9 @@ def prep_model(config: TrainingConfig) -> BaseModule:
             config.audio_model_config.label_names = ['P', 'B', 'SR', 'ISR','MUR', 'any'] # 順番が大事
             if config.audio_model_config.architecture.split("_")[0] == "ensamble": # ensambleはarchitectureで指定
                 return EnsambleAudioClassificationModule(config.audio_model_config,
-                                                         binary_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/trained_wavlm_projection/wavlm_binaryclass/checkpoints/stuttering-epoch=17-val_f1=0.00.ckpt",
-                                                         multiclass_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/trained_wavlm_projection/wavlm_multiclass_singlehead/checkpoints/stuttering-epoch=20-val_f1=0.00.ckpt",
-                                                         multilabel_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/wavlm_multilabel_change_linear_layer_num/checkpoints/stuttering-epoch=19-val_f1=0.00.ckpt",
+                                                         binary_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_binaryclass_hconv/checkpoints/stuttering-epoch=04-val_f1=0.00.ckpt",
+                                                         multiclass_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_multiclass_hconv/checkpoints/stuttering-epoch=16-val_f1=0.00.ckpt",
+                                                         multilabel_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_multilabel/checkpoints/stuttering-epoch=10-val_f1=0.00.ckpt",
                                                          train_fronted=False,
                                                          )
             
