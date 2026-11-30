@@ -13,7 +13,7 @@ from finetuning_callbacks import UnfreezeEncoderOnPlateau
 """
 --command example--
 
-nohup python pretrain.py --modality exp_audio --dataset_root "/work/abelab5/k_fuji/CASA/data/Voices-AWS/wav2vec2/dataset_duration=3_overlap=0" --dataset_annotator "A2" --audio_feature_extractor "wavlm" --audio_pretrained_model_name 'microsoft/wavlm-large' --output_dir "/work/abelab5/k_fuji/CASA/exp/wavlm" > try_wavlm.log 2>&1 &
+nohup python pretrain.py --modality pretrain --dataset_root "/work/abelab5/k_fuji/CASA/data/Voices-AWS/wav2vec2/dataset_duration=3_overlap=0" --dataset_annotator "A2" --audio_feature_extractor "wavlm" --audio_pretrained_model_name 'microsoft/wavlm-large' --output_dir "/work/abelab5/k_fuji/CASA/exp/wavlm" > try_wavlm.log 2>&1 &
 
 """
 """
@@ -21,7 +21,7 @@ BooleanOptionalAction使用例
 true時：--dataset_do_single_label
 false時：--no-dataset_do_single_label
 
-nohup python pretrain.py --modality exp_audio  --dataset_root "/work/abelab5/k_fuji/CASA/data/Voices-AWS/whisper" --dataset_annotator "A2" --audio_feature_extractor "whisper" --audio_pretrained_model_name "openai/whisper-medium" --output_dir "/work/abelab5/k_fuji/CASA/exp/train_extractor/whisper" --audio_learning_rate 1e-5 --batch_size 4 --max_epochs 50 > try_whisper_lr=1.0e-5.log 2>&1 &
+nohup python pretrain.py --modality pretrain --dataset_root "/work/abelab5/k_fuji/CASA/data/Voices-AWS/whisper" --dataset_annotator "A2" --audio_feature_extractor "whisper" --audio_pretrained_model_name "openai/whisper-medium" --output_dir "/work/abelab5/k_fuji/CASA/exp/train_extractor/whisper" --audio_learning_rate 1e-5 --batch_size 4 --max_epochs 50 > try_whisper_lr=1.0e-5.log 2>&1 &
 """
 
 def parse_args():
@@ -47,6 +47,7 @@ def parse_args():
     parser.add_argument('--audio_do_median_filter', action=argparse.BooleanOptionalAction, default=True, help="when test stage is started, preds item is used median filter.")
     parser.add_argument('--audio_architecture', type=str, default="lstm_multihead", choices=["lstm_singlehead", "lstm_multihead", "ensamble_transformer", "ensamble_linear", "ensamble_lstm"], help="classifierに用いるアーキテクチャタイプを指定")
     parser.add_argument('--audio_classification_task', type=str, default="multilabel", choices=["multilabel", "multiclass", "binaryclass"], help="分類タスクの手法を指定")
+    parser.add_argument("--audio_fusion_extractor_output", type=str, default="last_layer", choices=["last_layer", "hconv", "extractorのtransformer出力の統合方法"])
 
     # training arguments
     parser.add_argument('--seed', type=int, default=42, help='Random seed for training')
@@ -78,6 +79,14 @@ def main(args):
         filename='stuttering-{epoch:02d}-{val_f1:.2f}',
         monitor='val/f1',
         mode='max',
+        save_top_k=1
+    )
+
+    checkpoint_loss = ModelCheckpoint(
+        dirpath=os.path.join(config.output_dir, 'checkpoints'),
+        filename='stuttering-{epoch:02d}-{val_loss:.2f}',
+        monitor='val/loss',
+        mode='min',
         save_top_k=1
     )
     
@@ -129,7 +138,7 @@ def main(args):
             accelerator="gpu",
             devices=1,
             logger=logger,
-            callbacks=[unfreeze_encoder, checkpoint_callback,early_stopping],
+            callbacks=[unfreeze_encoder, checkpoint_callback, checkpoint_loss, early_stopping],
             gradient_clip_val=1.0
         )
     else:
@@ -139,12 +148,14 @@ def main(args):
             accelerator="gpu",
             devices=1,
             logger=logger,
-            callbacks=[checkpoint_callback, early_stopping],
+            callbacks=[checkpoint_callback, checkpoint_loss, early_stopping],
             gradient_clip_val=1.0
         )
         
     # Train and val
     trainer.fit(model, train_loader, val_loader)
+    
+    print("training is end.")
     
 if __name__ == "__main__":
     args = parse_args()
