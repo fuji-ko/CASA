@@ -1,5 +1,7 @@
 import sys
 import argparse
+from pathlib import Path
+from datetime import datetime
 import os
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint, EarlyStopping
@@ -26,8 +28,8 @@ nohup python train.py --modality exp_audio  --dataset_root "/work/abelab5/k_fuji
 def parse_args():
     parser = argparse.ArgumentParser(description="Train a stuttering detection model")
     # dataset arguments
-    parser.add_argument('--dataset_root', type=str, default='data/clips', help='Root directory for dataset')
-    parser.add_argument('--dataset_annotator', type=str, default='bau', help='Path to the label file')
+    parser.add_argument('--dataset_root', type=str, default='/work/abelab5/k_fuji/CASA/data/Voices-AWS/wav2vec2/dataset_duration=3_overlap=0', help='Root directory for dataset')
+    parser.add_argument('--dataset_annotator', type=str, default='A2', help='Path to the label file')
     parser.add_argument('--dataset_label', type=str, default=None, help='Label to use for upsampling')
     parser.add_argument('--dataset_sampling_rate', type=int, default=16000, help='Sampling rate for audio')
     parser.add_argument('--dataset_symptom_names', type=str, nargs="+", default=['P', 'B', 'SR', 'ISR', 'MUR'])
@@ -35,20 +37,21 @@ def parse_args():
     parser.add_argument('--dataset_do_speaker_adaptation', action=argparse.BooleanOptionalAction, default=False, help="この設定を有効にした場合，テストデータの各話者クリップからランダムに10%づつ取り出し学習データに加える")
     
     # audio model arguments
-    parser.add_argument('--audio_feature_extractor', type=str, default='wav2vec2', choices=['wav2vec2', 'wavlm', 'whisper'], help="feture extractor name")
-    parser.add_argument('--audio_pretrained_model_name', type=str, default='facebook/wav2vec2-base-960h', choices=['facebook/wav2vec2-base-960h', 'microsoft/wavlm-large', 'openai/whisper-medium'], help='Pretrained audio model name')
+    parser.add_argument('--audio_feature_extractor', type=str, default='wavlm', choices=['wav2vec2', 'wavlm', 'whisper'], help="feture extractor name")
+    parser.add_argument('--audio_pretrained_model_name', type=str, default='microsoft/wavlm-large', choices=['facebook/wav2vec2-base-960h', 'microsoft/wavlm-large', 'openai/whisper-medium'], help='Pretrained audio model name')
     parser.add_argument('--audio_freeze_encoder', action=argparse.BooleanOptionalAction, default=True, help='Freeze encoder layers of audio model')
     parser.add_argument('--audio_freeze_feature_extractor', action=argparse.BooleanOptionalAction, default=True, help='Freeze feature extractor layers of audio model')
     parser.add_argument('--audio_unfreeze_layers', type=int, default=None, help='Unfreeze layers of audio model')
-    # added argument
     parser.add_argument('--audio_learning_rate', type=float, default=5e-5, help='Learning rate for audio model')
+    # added argument
     parser.add_argument('--audio_iou_threshold', type=float, default=0.5, help='intersection of union of threshold')
     parser.add_argument('--audio_do_median_filter', action=argparse.BooleanOptionalAction, default=True, help="when test stage is started, preds item is used median filter.")
     parser.add_argument('--audio_architecture', type=str, default="lstm_multihead", choices=["lstm_singlehead", "lstm_multihead", "ensamble_transformer", "ensamble_linear", "ensamble_lstm"], help="classifierに用いるアーキテクチャタイプを指定")
     parser.add_argument('--audio_classification_task', type=str, default="multilabel", choices=["multilabel", "multiclass", "binaryclass"], help="分類タスクの手法を指定")
     parser.add_argument('--audio_finetuned_model_path', type=str, default=None, help="fine-tuningしたextractorやclassifierを用いる場合，読み込み先のモデルパスを指定．")
     parser.add_argument("--audio_output_classifier_layer", type=int, default=0, help="ensambleモデル学習時に，前段モデルから引っ張ってくる層番号を指定.0はclassifier headの最初のLinear層, 4を指定すると，logits前のlinear層が返される.")
-    parser.add_argument("--audio_fusion_extractor_output", type=str, default="last_layer", choices=["last_layer", "hconv", "extractorのtransformer出力の統合方法"])
+    parser.add_argument("--audio_fusion_extractor_output", type=str, default="last_layer", choices=["last_layer", "hconv"], help="extractorのtransformer出力の統合方法")
+    parser.add_argument("--audio_classifier_output_dim", type=int, default=6, choices=[6, 5, 1], help="分類器から出力されるクラス数を決定：吃音ありなしは1, 5症状のみの分類は5, 5症状+anyは6を指定")
 
     # video model arguments
     parser.add_argument('--video_pretrained_model_name', type=str, default='google/vivit-b-16x2-kinetics400', help='Pretrained video model name')
@@ -111,7 +114,8 @@ def main(args):
                                  split='train', 
                                  modality=config.modality, 
                                  feature_extractor=config.audio_model_config.feature_extractor, 
-                                 pretrained_model_name= config.audio_model_config.pretrained_model_name)
+                                 pretrained_model_name= config.audio_model_config.pretrained_model_name,
+                                 classifier_output_dim=config.audio_model_config.classifier_output_dim)
     # train_size = int(0.8 * len(dataset))
     # val_size = len(dataset) - train_size
     # train_dataset, val_dataset = torch.utils.data.random_split(dataset, [train_size, val_size])
@@ -128,7 +132,8 @@ def main(args):
                                split='val', 
                                modality=config.modality, 
                                feature_extractor=config.audio_model_config.feature_extractor,
-                               pretrained_model_name=config.audio_model_config.pretrained_model_name
+                               pretrained_model_name=config.audio_model_config.pretrained_model_name,
+                               classifier_output_dim=config.audio_model_config.classifier_output_dim
                                )
     val_loader = DataLoader(
         val_dataset,
@@ -143,7 +148,8 @@ def main(args):
                                 split='test', 
                                 modality=config.modality, 
                                 feature_extractor=config.audio_model_config.feature_extractor, 
-                                pretrained_model_name=config.audio_model_config.pretrained_model_name)
+                                pretrained_model_name=config.audio_model_config.pretrained_model_name,
+                                classifier_output_dim=config.audio_model_config.classifier_output_dim)
     test_loader = DataLoader(
         test_dataset,
         batch_size=config.batch_size,

@@ -69,7 +69,7 @@ class BaseModule(pl.LightningModule, ABC):
     def __init__(self, config: BaseModelConfig):
         super().__init__()
         self.config = config
-        # self.save_hyperparameters(vars(config))
+        self.save_hyperparameters(vars(config))
         
         # Set label names
         self.label_names = config.label_names
@@ -175,14 +175,16 @@ class BaseModule(pl.LightningModule, ABC):
             class_labels = labels[:, i]
             
             # Skip empty classes (all labels are 0)
-            if class_labels.sum() > 0:
-                # Update F1
-                self.per_class_metrics[f"{step_type}/f1_{label}"](class_preds, class_labels)
-                self.log(
-                    f"{step_type}/f1_{label}", 
-                    self.per_class_metrics[f"{step_type}/f1_{label}"], 
-                    on_epoch=True
-                )
+            # if class_labels.sum() > 0:
+
+            # Update F1
+            # すべて陰性のクラスも無視しない
+            self.per_class_metrics[f"{step_type}/f1_{label}"](class_preds, class_labels)
+            self.log(
+                f"{step_type}/f1_{label}", 
+                self.per_class_metrics[f"{step_type}/f1_{label}"], 
+                on_epoch=True
+            )
                 
                 # # Update Accuracy
                 # self.per_class_metrics[f"{step_type}_acc_{label}"](class_preds, class_labels)
@@ -252,17 +254,135 @@ class BaseModule(pl.LightningModule, ABC):
     def _prepare_prediction_inputs(self, inputs: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         pass
 
+    def load_sep28k_multihead_weights(self,
+                                 prediction_model: LSTMMultiHead,
+                                 checkpoint_state: Dict[str, torch.Tensor]):
+        """sep28kのmultihead重みをCASAへ転用する"""
+        if not isinstance(prediction_model, LSTMMultiHead):
+            raise TypeError("LSTMMultiHeadを指定してください")
+        
+        # casa -> sep
+        head_mapping = {
+            "ISR": "SoundRep",
+            "SR": "SoundRep",
+            "MUR": "WordRep",
+            "B": "Block",
+            "P": "Prolongation",
+            "any": "any",
+        }
+        if set(prediction_model.label_names) != set(head_mapping):
+            raise ValueError(f"想定外のCASAラベル: {prediction_model.label_names}")
+        
+        prefix = "prediction_model."
+        source_state = {
+            key.removeprefix(prefix): value
+            for key, value in checkpoint_state.items()
+            if key.startswith(prefix)
+            }
+        
+        if not source_state:
+            raise ValueError("sep分類器の重みが見つかりません")
+        
+        target_state = prediction_model.state_dict()
+        transfer_state = {}
+        
+        # 各headの最終linearは転用しなくてもいいが，今回は転用することにする
+        excluded_keys = {
+            f"classifier.{label}.4.{parameter}"
+            for label in prediction_model.label_names
+            for parameter in ("weight", "bias")
+        }
+        
+        for target_key, target_value in target_state.items():
+            # if target_key in excluded_keys:
+            #     continue
+            
+            if target_key.startswith("lstm."):
+                source_key = target_key
+                
+            elif target_key.startswith("classifier."):
+                _, target_label, suffix = target_key.split(".", 2)
+                source_label = head_mapping[target_label]
+                source_key = f"classifier.{source_label}.{suffix}"
+                
+            else:
+                raise ValueError(f"未対応のパラメータ: {target_key}")
+            
+            if source_key not in source_state:
+                raise KeyError(f"転用元の重みがありません: {source_key}")
+            
+            source_value = source_state[source_key]
+            
+            if source_value.shape != target_value.shape:
+                raise ValueError(
+                    f"形状不一致: {source_key} → {target_key}: "
+                    f"{tuple(source_value.shape)} != "
+                    f"{tuple(target_value.shape)}"
+                )
+                
+            transfer_state[target_key] = source_value
+
+        # HConvを使用する場合は、その重みも転用する
+        if self.fusion_extractor_output == "hconv":
+            hconv_state = {
+                key.removeprefix("hconv."): value
+                for key, value in checkpoint_state.items()
+                if key.startswith("hconv.")
+            }
+
+            if not hconv_state:
+                raise ValueError(
+                    "転用元のチェックポイントにHConvの重みが見つかりません"
+                )
+
+            self.hconv.load_state_dict(hconv_state, strict=True)
+            
+        result = prediction_model.load_state_dict(transfer_state,strict=True)
+        if result.unexpected_keys:
+            raise RuntimeError(f"想定外の重み不一致: {result}")
+        return result
+
 class AudioClassificationModule(BaseModule):
-    """Wav2Vec2-based stuttering classification model"""
+    """Clip level stuttering classification model
+        タスクはマルチラベル分類を想定"""
 
     def __init__(self, config: AudioModelConfig):
         super().__init__(config)
+        self.feature_extractor = config.feature_extractor
+        self.fusion_extractor_output = config.fusion_extractor_output
+        self.classifier_output_dim = config.classifier_output_dim
         
-        # Load pre-trained wav2vec model
-        self.backbone = Wav2Vec2Model.from_pretrained(config.pretrained_model_name)
+        # Load pre-trained feature_extractor model
+        if self.feature_extractor == "wav2vec2":
+            self.backbone = Wav2Vec2Model.from_pretrained(config.pretrained_model_name)
+            print("used of wav2vec2")
+        elif self.feature_extractor == "wavlm":
+            self.backbone = WavLMModel.from_pretrained(config.pretrained_model_name) # 1028
+            print("used of wavlm")
+        else:
+            raise ValueError(f"Undefined feature_extractor: {self.feature_extractor}")
         
         # Get hidden size from config
         hidden_size = self.backbone.config.hidden_size
+
+        # Initialized Hconv interface
+        if self.fusion_extractor_output == "hconv":
+            num_layers = self.backbone.config.num_hidden_layers + 1 # なぜ+1するのだろうか
+            self.hconv = HierarchicalConvInterface(
+                HierarchicalConvInterfaceConfig(
+                    upstream_layer_num=num_layers,
+                    upstream_feat_dim=hidden_size,
+                    conv_kernel_size=3,
+                    conv_kernel_stride=2,
+                    output_dim=hidden_size,
+                    normalize=True,
+                )
+            )
+
+        # Load finetuned model 
+        if config.finetuned_model_path is not None:
+            checkpoint = torch.load(config.finetuned_model_path, map_location="cpu", weights_only=False)
+            state = checkpoint["state_dict"]
         
         # Freeze feature extractor if needed
         if config.freeze_feature_extractor:
@@ -280,25 +400,31 @@ class AudioClassificationModule(BaseModule):
         if config.label_names is None or len(config.label_names) == 0:
             raise ValueError("label_names must be provided and non-empty for audio model")
         
-        self.classifier = nn.ModuleDict()
-        for label in self.label_names:
-            self.classifier[label] = nn.Sequential(
-                nn.Linear(hidden_size, hidden_size),
-                nn.LayerNorm(hidden_size),
-                nn.GELU(),
-                nn.Dropout(config.dropout),
-                nn.Linear(hidden_size, 1)  # Binary classification for each label
-            ) # nn.Sequentialは処理が上から下へ順番に流れる場合に，複数の層をまとめて書く関数
-        
+        # select classification model
+        architecture_cls = ARCHITECTURES[config.architecture]
+        self.prediction_model = architecture_cls(
+                hidden_size = hidden_size,
+                label_names=self.label_names,
+                dropout=config.dropout,
+                )
+
+        # finetuned checkpoint activate to classifier model
+        if config.finetuned_model_path is not None:
+            print("used finetuned model to classifier.")
+            # stateはbackboneに取得したcheckpoint["state_dict"]を使用
+            self.load_sep28k_multihead_weights(
+                prediction_model=self.prediction_model,
+                checkpoint_state=state,
+            )
         self.print_trainable_parameters()
     
     def freeze_feature_extraction(self):
-        """Freeze the feature extraction part of wav2vec2"""
-        for param in self.backbone.feature_extractor.parameters():
+        """Freeze the feature extraction part"""
+        for param in self.backbone.parameters():
             param.requires_grad = False
     
     def freeze_encoder(self):
-        """Freeze the transformer encoder part of wav2vec2"""
+        """Freeze the transformer encoder part"""
         for param in self.backbone.encoder.parameters():
             param.requires_grad = False
     
@@ -320,26 +446,31 @@ class AudioClassificationModule(BaseModule):
             attention_mask=attention_mask,
             output_hidden_states=True,
         )
-        hidden_states = outputs.last_hidden_state  # (B, T, D)
+        if self.fusion_extractor_output == "last_layer":
+            # last_layerの場合，extractorの最終層のtransformerからの出力を採用
+            hidden_states = outputs.last_hidden_state  # (B, T, D)
+            
+        elif self.fusion_extractor_output == "hconv":
+            # 全出力をhcovを用いて1出力に統合
+            stacked_hs = torch.stack(outputs.hidden_states, dim=0) # L*(B,T,D)のタプル -> (L, B, T, D)
+            hidden_states = self.hconv(stacked_hs) # (B, T, D)
         
+        # Classification head
+        frame_logits = self.prediction_model(hidden_states)
+
         # Pool hidden states
         if attention_mask is not None:
             # Masked mean pooling
-            pooled = self._masked_mean(hidden_states, attention_mask)
+            pooled = _masked_mean(frame_logits, attention_mask)
         else:
             # Global mean pooling
-            pooled = hidden_states.mean(dim=1)  # (B, D)
-        
-        # Classification head
-        logits = {}
-        for label, head in self.classifier.items():
-            logits[label] = head(pooled)
-        # Convert logits to a single tensor
-        logits = torch.cat([logits[label] for label in self.label_names], dim=1) # shape (B, num_labels)
+            pooled = frame_logits.mean(dim=1)  # (B, D)
+
+        logits = pooled # BaseModuleはなるべく書き換えたくない
         
         return {
             "logits": logits,
-            "pooled_output": pooled,
+            "frame_logits": frame_logits,
             "hidden_states": outputs.hidden_states
         }
 
@@ -347,6 +478,12 @@ class AudioClassificationModule(BaseModule):
         """Prepare audio inputs and labels from batch"""
         audio_inputs = batch["audio_inputs"] # (B, 1, T)
         input_values = audio_inputs["input_values"].squeeze(1)  # (B, T)
+        """
+        audio_inputs["input_values"]はprepare.py内で作られます.
+        "audio_inputs": {
+                                "input_values": tensor,  # (1, N)
+                                }
+        """
         attention_mask = audio_inputs.get("attention_mask", None)
         
         inputs = {"input_values": input_values}
@@ -365,6 +502,15 @@ class AudioClassificationModule(BaseModule):
             prepared_inputs["attention_mask"] = inputs["attention_mask"].to(self.device)
             
         return prepared_inputs
+
+    # WavLMのパラメータが凍結されている場合，WavLMをevalモードにする
+    def train(self, mode=True):
+        super().train(mode)
+        
+        if not any(p.requires_grad for p in self.backbone.parameters()):
+            self.backbone.eval()
+            
+        return self
 
 class Sep28kAudioClassificationModule(BaseModule):
     """sep28k学習時のモデル"""
@@ -821,94 +967,6 @@ class FrameLevelAudioClassificationModule(BaseModule):
                 task="multiclass", num_classes=num_classes, average="micro"
             )
             self.val_epoch_accuracy = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes,average="micro")
-            
-    def load_sep28k_multihead_weights(self,
-                                 prediction_model: LSTMMultiHead,
-                                 checkpoint_state: Dict[str, torch.Tensor]):
-        """sep28kのmultihead重みをCASAへ転用する"""
-        if not isinstance(prediction_model, LSTMMultiHead):
-            raise TypeError("LSTMMultiHeadを指定してください")
-        
-        # casa -> sep
-        head_mapping = {
-            "ISR": "SoundRep",
-            "SR": "SoundRep",
-            "MUR": "WordRep",
-            "B": "Block",
-            "P": "Prolongation",
-            "any": "any",
-        }
-        if set(prediction_model.label_names) != set(head_mapping):
-            raise ValueError(f"想定外のCASAラベル: {prediction_model.label_names}")
-        
-        prefix = "prediction_model."
-        source_state = {
-            key.removeprefix(prefix): value
-            for key, value in checkpoint_state.items()
-            if key.startswith(prefix)
-            }
-        
-        if not source_state:
-            raise ValueError("sep分類器の重みが見つかりません")
-        
-        target_state = prediction_model.state_dict()
-        transfer_state = {}
-        
-        # 各headの最終linearは転用しなくてもいいが，今回は転用することにする
-        excluded_keys = {
-            f"classifier.{label}.4.{parameter}"
-            for label in prediction_model.label_names
-            for parameter in ("weight", "bias")
-        }
-        
-        for target_key, target_value in target_state.items():
-            # if target_key in excluded_keys:
-            #     continue
-            
-            if target_key.startswith("lstm."):
-                source_key = target_key
-                
-            elif target_key.startswith("classifier."):
-                _, target_label, suffix = target_key.split(".", 2)
-                source_label = head_mapping[target_label]
-                source_key = f"classifier.{source_label}.{suffix}"
-                
-            else:
-                raise ValueError(f"未対応のパラメータ: {target_key}")
-            
-            if source_key not in source_state:
-                raise KeyError(f"転用元の重みがありません: {source_key}")
-            
-            source_value = source_state[source_key]
-            
-            if source_value.shape != target_value.shape:
-                raise ValueError(
-                    f"形状不一致: {source_key} → {target_key}: "
-                    f"{tuple(source_value.shape)} != "
-                    f"{tuple(target_value.shape)}"
-                )
-                
-            transfer_state[target_key] = source_value
-
-        # HConvを使用する場合は、その重みも転用する
-        if self.fusion_extractor_output == "hconv":
-            hconv_state = {
-                key.removeprefix("hconv."): value
-                for key, value in checkpoint_state.items()
-                if key.startswith("hconv.")
-            }
-
-            if not hconv_state:
-                raise ValueError(
-                    "転用元のチェックポイントにHConvの重みが見つかりません"
-                )
-
-            self.hconv.load_state_dict(hconv_state, strict=True)
-            
-        result = prediction_model.load_state_dict(transfer_state,strict=True)
-        if result.unexpected_keys:
-            raise RuntimeError(f"想定外の重み不一致: {result}")
-        return result
             
     def freeze_feature_extraction(self):
         """Freeze the feature extraction p1art of wav2vec2
@@ -1890,7 +1948,13 @@ class MultimodalClassificationModule(BaseModule):
 def prep_model(config: TrainingConfig) -> BaseModule:
 
     if config.modality == "audio":
-        config.audio_model_config.label_names = ['P', 'B', 'SR', 'ISR','MUR', 'any']
+        # 分類器の出力クラス数を指定
+        if config.audio_model_config.classifier_output_dim == 6:
+            config.audio_model_config.label_names = ['P', 'B', 'SR', 'ISR','MUR', 'any']
+        elif config.audio_model_config.classifier_output_dim == 5:
+            config.audio_model_config.label_names = ['P', 'B', 'SR', 'ISR','MUR']
+        elif config.audio_model_config.classifier_output_dim == 1:
+            config.audio_model_config.label_names = ['any']
         return AudioClassificationModule(config.audio_model_config)
     
     elif config.modality == "exp_audio":
@@ -1898,11 +1962,12 @@ def prep_model(config: TrainingConfig) -> BaseModule:
         if config.audio_model_config.classification_task == "multilabel":
             config.audio_model_config.label_names = ['P', 'B', 'SR', 'ISR','MUR', 'any'] # 順番が大事
             if config.audio_model_config.architecture.split("_")[0] == "ensamble": # ensambleはarchitectureで指定
-                return EnsambleAudioClassificationModule(config.audio_model_config,
-                                                         binary_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_binaryclass_hconv/checkpoints/stuttering-epoch=04-val_f1=0.00.ckpt",
-                                                         multiclass_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_multiclass_hconv/checkpoints/stuttering-epoch=16-val_f1=0.00.ckpt",
-                                                         multilabel_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_multilabel/checkpoints/stuttering-epoch=10-val_f1=0.00.ckpt",
-                                                         train_fronted=False,
+                return EnsambleAudioClassificationModule(
+                    config.audio_model_config,
+                    binary_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_binaryclass_hconv/checkpoints/stuttering-epoch=04-val_f1=0.00.ckpt",
+                    multiclass_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_multiclass_hconv/checkpoints/stuttering-epoch=16-val_f1=0.00.ckpt",
+                    multilabel_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_multilabel/checkpoints/stuttering-epoch=10-val_f1=0.00.ckpt",
+                    train_fronted=False,
                                                          )
             
         elif config.audio_model_config.classification_task == "multiclass":

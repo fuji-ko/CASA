@@ -40,6 +40,7 @@ class AudioModelConfig(BaseModelConfig):
     do_median_filter: bool = True
     output_classifier_layer: int = 0
     fusion_extractor_output: str="last_layer"
+    classifier_output_dim: int = 6
     loss_weights: List[float] = field(default_factory=lambda: [
         # 0.9,  # SR
         # 0.7,  # ISR
@@ -109,6 +110,21 @@ class TrainingConfig:
         
 # update configs from args
 def from_args(args):
+    """output->
+
+    config：TrainingConfig
+    ├── seed = 42
+    ├── batch_size = 32
+    ├── num_workers = 4
+    ├── max_epochs = 10
+    ├── gradient_clip_val = 1.0
+    ├── modality = "audio"
+    ├── train_encoder = False
+    ├── dataset_config：DatasetConfig
+    ├── audio_model_config：AudioModelConfig
+    └── video_model_config：VideoModelConfig
+    """
+
     config = TrainingConfig()
     for key, value in vars(args).items(): # varsはNamespace型(argparse.Namespace)を辞書型に変更
         # print(f"BEFORE: {key} = {value}")

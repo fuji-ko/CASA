@@ -80,13 +80,13 @@ class BaseDataset(Dataset):
         labels: dict[str, int] = {}
         for label in self.labels:
             if label in clip_data and not pd.isna(clip_data[label]):
-                labels[label] = clip_data[label] # clipdata[label] : int(0 or 1)
+                labels[label] = clip_data[label]
             else:
                 labels[label] = None
         labels['any'] = any(val for val in labels.values() if val is not None)
         # labels['primary'] = any(val for val in labels.values() if val in self.primary_labels)
         # labels['secondary'] = any(val for val in labels.values() if val in self.secondary_labels)
-        return labels # ex) labels={'SR': 0, 'ISR': 0, 'MUR': 0, 'P': 0, 'B': 0, 'V': 0, 'FG': 0, 'HM': 0, 'ME': 0, 'any': False}
+        return labels
     
     def __len__(self) -> int:
         return len(self.clips)
@@ -106,18 +106,29 @@ class AudioDataset(BaseDataset):
                  annotator: str, 
                  sampling_rate: int = 16000,
                  split: str = "train",
+                 classifier_output_dim: int = 6,
                  label: Optional[List[str]] = None,
                  **kwargs):
         
         self.target_sampling_rate = sampling_rate
         super().__init__(root, annotator, split, label)
+        self.classifier_output_dim = classifier_output_dim
     
     def __getitem__(self, idx):
 
         clip_id = self.clips[idx]
-        clip_data = self.data_df[self.data_df['clip_id'] == clip_id].iloc[0]
-        media_file = clip_data['media_file']
-        task = clip_data['task']
+        clip_data = self.data_df[self.data_df['clip_id'] == clip_id] # 同一clip_idが複数行存在する可能性があるため，複数行のDataFrameを許容する．
+
+        # debag:
+        for column in ("media_file", "task"):
+            if clip_data[column].nunique(dropna=False) != 1:
+                raise ValueError(
+                    f"clip_id={clip_id}: {column}が行間で一致しません。"
+                    f"値={clip_data[column].unique().tolist()}"
+                )
+
+        media_file = clip_data['media_file'].iloc[0] # clip_dataは複数行あるため，先頭行を返す.
+        task = clip_data['task'].iloc[0]
         audio_path = self.get_item_paths(f"{task}_{media_file}")['audio']
 
         if os.path.exists(audio_path):
@@ -132,6 +143,27 @@ class AudioDataset(BaseDataset):
             "audio_inputs": audio,
             **label, # 辞書の中身を展開: {"A": ~, "B": ~} -> {"A": ~}, {"B": ~} 
         }
+    
+    def process_label(self, clip_data) -> Dict[str, int]:
+        """Process labels from dataframe row"""
+        """作成するラベルは主要症状のみにする"""
+
+        labels: dict[str, int] = {}
+        binary_labels = {}
+        for label in self.primary_labels:
+            labels[label] = int(clip_data[label].eq(1).any()) # 同じクリップに属する複数行を調べ、その症状が1行でも陽性なら、クリップ全体を陽性にする処理
+
+        if self.classifier_output_dim == 5:
+            return labels 
+        elif self.classifier_output_dim == 6:
+            labels['any'] = any(val for val in labels.values() if val is not None)
+            return labels
+        elif self.classifier_output_dim == 1:
+            binary_labels["any"] = any(val for val in labels.values() if val is not None)
+            return binary_labels
+        else:
+            raise ValueError(f"未対応のclassifier_output_dim: {self.classifier_output_dim}" )
+        # ex) labels={'SR': 0, 'ISR': 0, 'MUR': 0, 'P': 0, 'B': 0,'any': False}
         
 class Sep28kAudioDataset(Dataset):
     def __init__(self,
@@ -633,13 +665,17 @@ class VideoAudioDataset(BaseDataset):
 
 def prep_dataset(config: DatasetConfig, 
                  classification_task: str = "multilabel",
+                 classifier_output_dim: int = 6,
                  split: str = "train", 
                  modality: Optional[str] = 'audio', 
                  feature_extractor: str = "wav2vec2", 
                  pretrained_model_name: str = 'facebook/wav2vec2-base-960h') -> Union[AudioDataset, VideoDataset, VideoAudioDataset]:
 
     if modality == "audio":
-        return AudioDataset(**vars(config), split=split)
+        return AudioDataset(**vars(config),
+                            classifier_output_dim = classifier_output_dim,
+                            split=split
+                            )
     elif modality == "exp_audio":
         return FrameLevelAudioDataset(**vars(config),
                                       classification_task=classification_task,
