@@ -11,6 +11,7 @@ from configs import from_args
 from models import prep_model
 from dataset import prep_dataset, collate_fn
 from finetuning_callbacks import UnfreezeEncoderOnPlateau
+import logging
 
 """
 --command example--
@@ -22,8 +23,6 @@ nohup python train.py --modality exp_audio --dataset_root "/work/abelab5/k_fuji/
 BooleanOptionalAction使用例
 true時：--dataset_do_single_label
 false時：--no-dataset_do_single_label
-
-nohup python train.py --modality exp_audio  --dataset_root "/work/abelab5/k_fuji/CASA/data/Voices-AWS/whisper" --dataset_annotator "A2" --audio_feature_extractor "whisper" --audio_pretrained_model_name "openai/whisper-medium" --output_dir "/work/abelab5/k_fuji/CASA/exp/train_extractor/whisper" --audio_learning_rate 1e-5 --batch_size 4 --max_epochs 50 > try_whisper_lr=1.0e-5.log 2>&1 &
 """
 def parse_args():
     parser = argparse.ArgumentParser(description="Train a stuttering detection model")
@@ -42,7 +41,7 @@ def parse_args():
     parser.add_argument('--audio_freeze_encoder', action=argparse.BooleanOptionalAction, default=True, help='Freeze encoder layers of audio model')
     parser.add_argument('--audio_freeze_feature_extractor', action=argparse.BooleanOptionalAction, default=True, help='Freeze feature extractor layers of audio model')
     parser.add_argument('--audio_unfreeze_layers', type=int, default=None, help='Unfreeze layers of audio model')
-    parser.add_argument('--audio_learning_rate', type=float, default=5e-5, help='Learning rate for audio model')
+    parser.add_argument('--audio_learning_rate', type=float, default=1e-5, help='Learning rate for audio model')
     # added argument
     parser.add_argument('--audio_iou_threshold', type=float, default=0.5, help='intersection of union of threshold')
     parser.add_argument('--audio_do_median_filter', action=argparse.BooleanOptionalAction, default=True, help="when test stage is started, preds item is used median filter.")
@@ -79,12 +78,34 @@ def parse_args():
 def main(args):
     config = from_args(args) # コマンドライン引数を階層構造を持ったconfigに振り分ける作業
     # pl.seed_everything(config.seed)
-    print(config)
     
     # Initialize logger
     # logger = WandbLogger(name="stuttering-detection", project="stuttering-detection", log_model=True, config=config)
     logger = TensorBoardLogger(os.path.join(config.output_dir, 'tb_logs'), name="{}-stuttering-detection".format(config.modality))
+    
+    # TensorBoardと同じversionディレクトリへ保存
+    log_dir = Path(logger.log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    
+    # ファイルを自動生成
+    log_path = log_dir / f"train_{datetime.now():%Y%m%d_%H%M%S}.log"
+    # 以降のprintやTracebackをファイルへ出力
+    log_file = log_path.open("a", encoding="utf-8", buffering=1)
+    sys.stdout = log_file
+    sys.stderr = log_file
+    
+    # Lightningの既存ハンドラも同じファイルへ切り替える
+    lightning_logger = logging.getLogger("pytorch_lightning")
+
+    for handler in lightning_logger.handlers:
+        if (
+            isinstance(handler, logging.StreamHandler)
+            and not isinstance(handler, logging.FileHandler)
+        ):
+            handler.setStream(log_file)
+            
     logger.log_hyperparams(vars(config))
+    print(config)
 
     # Callbacks
     checkpoint_callback = ModelCheckpoint(
