@@ -255,9 +255,9 @@ class BaseModule(pl.LightningModule, ABC):
         pass
 
     def load_sep28k_multihead_weights(self,
-                                 prediction_model: LSTMMultiHead,
-                                 checkpoint_state: Dict[str, torch.Tensor]):
-        """sep28kのmultihead重みをCASAへ転用する"""
+                                prediction_model: LSTMMultiHead,
+                                checkpoint_state: Dict[str, torch.Tensor]):
+        """sep28kのmultihead重みをCASA分類モデルへ転用する"""
         if not isinstance(prediction_model, LSTMMultiHead):
             raise TypeError("LSTMMultiHeadを指定してください")
         
@@ -341,6 +341,67 @@ class BaseModule(pl.LightningModule, ABC):
         if result.unexpected_keys:
             raise RuntimeError(f"想定外の重み不一致: {result}")
         return result
+
+    def load_casa_multihead_weights(self,
+                                    prediction_model: LSTMMultiHead,
+                                    checkpoint_state: Dict[str, torch.Tensor],
+                                    ):
+            """casaの学習済みHConv, LSTM, classifier headを転用する"""
+            if not isinstance(prediction_model, LSTMMultiHead):
+                raise TypeError("LSTMMultiHeadを指定してください")
+
+            if self.fusion_extractor_output != "hconv":
+                raise ValueError(f"fusion_extractor_output=hconvが必要です.")
+            
+            def extract_weights(module, prefix, allow_extra=False):
+
+                #層名と学習済み重みを格納した辞書の作成
+                source = {
+                    key.removeprefix(prefix): value
+                    for key, value in checkpoint_state.items()
+                    if key.startswith(prefix)
+                }
+                if not source: raise ValueError(f"{prefix}の重みが見つかりません")
+
+                # 読み込み先のmodule情報
+                target = module.state_dict()
+
+                missing = set(target) - set(source)
+                if missing :
+                    raise KeyError(f"{prefix}の余分なキー: {sorted(missing)}")
+
+                if not allow_extra:
+                    unexpected = set(source) - set(target)
+                    if unexpected:
+                        raise ValueError(
+                            f"{prefix}の余分なキー: {sorted(unexpected)}"
+                        )
+
+                selected = {}
+                for key, target_value in target.items():
+                    source_value = source[key] # sourceから任意の値を取り出す
+                    if source_value.shape != target_value.shape:
+                        raise ValueError(
+                            f"形状不一致: {prefix}{key}: "
+                            f"{tuple(source_value.shape)} != "
+                            f"{tuple(target_value.shape)}"
+                        )
+                    selected[key] = source_value
+
+                return selected
+            hconv_state = extract_weights(self.hconv, "hconv.")
+
+            # 6ラベルから5ラベル, anyのみへの転用にも対応
+            classifier_state = extract_weights(prediction_model,
+                                               "prediction_model.",
+                                               allow_extra=True,
+                                               )
+            
+            self.hconv.load_state_dict(hconv_state, strict=True)
+            result = prediction_model.load_state_dict(classifier_state, strict=True)
+            print("Loaded CASA HConv and multihead classifier weights.")
+            return result
+
 
 class AudioClassificationModule(BaseModule):
     """Clip level stuttering classification model
@@ -869,59 +930,59 @@ class FrameLevelAudioClassificationModule(BaseModule):
         
         # finetuned checkpoint activate to classifier model
         if config.finetuned_model_path is not None:
-            print("used finetuned model to classifier.")
-            if self.classification_task in ("multiclass", "binaryclass"):
-                prediction_state = {
-                    key.removeprefix("prediction_model."): value
-                    for key, value in state.items()
-                    if key.startswith("prediction_model.")
-                }
-                if not prediction_state:
-                    raise ValueError("prediction_modelの重みが見つかりません")
+        #     print("used finetuned model to classifier.")
+        #     if self.classification_task in ("multiclass", "binaryclass"):
+        #         prediction_state = {
+        #             key.removeprefix("prediction_model."): value
+        #             for key, value in state.items()
+        #             if key.startswith("prediction_model.")
+        #         }
+        #         if not prediction_state:
+        #             raise ValueError("prediction_modelの重みが見つかりません")
                 
-                # 最終Linear層だけ除外
-                # SEP28kとCASAではlogits次元が異なるため
-                excluded_keys = {
-                    "classifier.4.weight",
-                    "classifier.4.bias",
-                }
-                prediction_state = {
-                    key: value
-                    for key, value in prediction_state.items()
-                    if key not in excluded_keys
-                }
-                result = self.prediction_model.load_state_dict(
-                    prediction_state,
-                    strict=False,
-                )
-                print("loaded fintuned classifier model.")
+        #         # 最終Linear層だけ除外
+        #         # SEP28kとCASAではlogits次元が異なるため
+        #         excluded_keys = {
+        #             "classifier.4.weight",
+        #             "classifier.4.bias",
+        #         }
+        #         prediction_state = {
+        #             key: value
+        #             for key, value in prediction_state.items()
+        #             if key not in excluded_keys
+        #         }
+        #         result = self.prediction_model.load_state_dict(
+        #             prediction_state,
+        #             strict=False,
+        #         )
+        #         print("loaded fintuned classifier model.")
                 
-                # 意図した最終層以外にも不足，余分なキーがないか確認
-                if (
-                    set(result.missing_keys) != excluded_keys
-                    or result.unexpected_keys
-                ):
-                    raise RuntimeError(f"想定外の重み不一致: {result}")
+        #         # 意図した最終層以外にも不足，余分なキーがないか確認
+        #         if (
+        #             set(result.missing_keys) != excluded_keys
+        #             or result.unexpected_keys
+        #         ):
+        #             raise RuntimeError(f"想定外の重み不一致: {result}")
 
             
-                # HConvを使用する場合は、その重みも転用する
-                if self.fusion_extractor_output == "hconv":
-                    hconv_state = {
-                        key.removeprefix("hconv."): value
-                        for key, value in state.items()
-                        if key.startswith("hconv.")
-                    }
+        #         # HConvを使用する場合は、その重みも転用する
+        #         if self.fusion_extractor_output == "hconv":
+        #             hconv_state = {
+        #                 key.removeprefix("hconv."): value
+        #                 for key, value in state.items()
+        #                 if key.startswith("hconv.")
+        #             }
 
-                    if not hconv_state:
-                        raise ValueError(
-                            "転用元のチェックポイントにHConvの重みが見つかりません"
-                        )
+        #             if not hconv_state:
+        #                 raise ValueError(
+        #                     "転用元のチェックポイントにHConvの重みが見つかりません"
+        #                 )
 
-                    self.hconv.load_state_dict(hconv_state, strict=True)
+        #             self.hconv.load_state_dict(hconv_state, strict=True)
                 
-            elif self.classification_task == "multilabel":
+            if self.classification_task == "multilabel":
                 # stateはbackboneに取得したcheckpoint["state_dict"]を使用
-                self.load_sep28k_multihead_weights(
+                self.load_casa_multihead_weights(
                     prediction_model=self.prediction_model,
                     checkpoint_state=state,
                 )

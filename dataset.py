@@ -36,7 +36,7 @@ class BaseDataset(Dataset):
         self.split = split
 
         self.data_df = self.prep_df()
-        self.clips = self.data_df['clip_id']
+        self.clips = self.data_df['clip_id'].drop_duplicates().reset_index(drop=True) # 現在のcsvでは一つのクリップに複数行があるため，一意なclip_idを取り出す処理を行う.
          
     def prep_df(self):
         label_path = os.path.join(self.root, "labels", f"{self.annotator}.csv")
