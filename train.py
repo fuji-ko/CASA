@@ -23,6 +23,9 @@ nohup python train.py --modality exp_audio --dataset_root "/work/abelab5/k_fuji/
 BooleanOptionalAction使用例
 true時：--dataset_do_single_label
 false時：--no-dataset_do_single_label
+
+
+GPU指定時: CUDA_VISIBLE_DEVICES=1
 """
 def parse_args():
     parser = argparse.ArgumentParser(description="Train a stuttering detection model")
@@ -111,7 +114,7 @@ def main(args):
     checkpoint_callback = ModelCheckpoint(
         dirpath=os.path.join(config.output_dir, 'checkpoints'),
         filename='stuttering-{epoch:02d}-{val_f1:.2f}',
-        monitor='val/f1',
+        monitor='val/epoch_f1',
         mode='max',
         save_top_k=1
     )
@@ -125,7 +128,7 @@ def main(args):
     )
     
     early_stopping = EarlyStopping(
-        monitor='val/f1',
+        monitor='val/epoch_f1',
         patience=10,
         mode='max'
     )

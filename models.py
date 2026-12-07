@@ -638,26 +638,6 @@ class Sep28kAudioClassificationModule(BaseModule):
         self.print_trainable_parameters()
 
         self.test_conf = torchmetrics.classification.MultilabelConfusionMatrix(num_labels=len(self.label_names), threshold=0.5)
-        if self.classification_task in ("multiclass", "binaryclass"):
-            num_classes = len(self.label_names)
-            
-            self.train_accuracy = torchmetrics.Accuracy(
-                task="multiclass", num_classes=num_classes, average="micro"
-            )
-            self.val_accuracy = torchmetrics.Accuracy(
-            task="multiclass", num_classes=num_classes, average="micro"
-            )
-            self.test_accuracy = torchmetrics.Accuracy(
-                task="multiclass", num_classes=num_classes, average="micro"
-            )
-
-            self.val_f1 = torchmetrics.F1Score(
-                task="multiclass", num_classes=num_classes, average="micro"
-            )
-            self.test_f1 = torchmetrics.F1Score(
-                task="multiclass", num_classes=num_classes, average="micro"
-            )
-            self.val_epoch_accuracy = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes,average="micro")
 
     def freeze_feature_extraction(self):
         """Freeze the feature extraction part of wav2vec2
@@ -773,6 +753,7 @@ class Sep28kAudioClassificationModule(BaseModule):
                 self.log("val_acc", self.val_accuracy, prog_bar=True, on_epoch=True)
                 self.log("val/f1", self.val_f1, prog_bar=True, on_epoch=True)
                 self._update_per_class_metrics(preds, labels, step_type)
+                
             elif self.classification_task in ("multiclass", "binaryclass"):
                 probs = torch.softmax(logits, dim=-1)
                 pred_classes = probs.argmax(dim=-1)
@@ -997,7 +978,7 @@ class FrameLevelAudioClassificationModule(BaseModule):
         for label in self.label_names:
             self.event_metrics["test"][label] = {"tp":0, "fp":0, "fn":0}
             # val/event_f1については，epochごとに出力
-            self.event_metrics["val"][label] = {"tp": 0, "fp": 0, "fn": 0}
+            # self.event_metrics["val"][label] = {"tp": 0, "fp": 0, "fn": 0}
         # memo
         # torchmetrics.F1Scoreを定義することで,stepごとのTP, FP, TNなどの統計量を蓄積し，epoch終了時にまとめてF1を再計算
         
@@ -1173,6 +1154,7 @@ class FrameLevelAudioClassificationModule(BaseModule):
         # sigmoidの場合は独立に予測確率を算出するので，BCEを使用
         if self.classification_task == "multilabel":
             loss = F.binary_cross_entropy_with_logits(logits, labels, loss_weights, reduction='mean')
+
         # multiclassでは一クラスを確実に予測するのでcross entropy lossを選択
         if self.classification_task == "multiclass" or self.classification_task == "binaryclass":
             # 各フレームで正解クラスが必ず一つであることを確認
@@ -1186,48 +1168,21 @@ class FrameLevelAudioClassificationModule(BaseModule):
                 reduction="mean",
             )
 
-        # # Compute predictions
-        # preds = torch.sigmoid(logits) > 0.5
-
         # Update metrics
         if step_type == "train":
-            # self.train_accuracy(preds, labels)
-            # self.train_f1(preds, labels)
-            preds = torch.sigmoid(logits) > 0.5
+            preds = torch.sigmoid(logits) > 0.5 # ダミースコア
             self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True)
             # self.log("train/acc", self.train_accuracy, prog_bar=True, on_epoch=True)
             # self.log("train/f1", self.train_f1, prog_bar=True, on_epoch=True)
             
         elif step_type == "val":
             if self.classification_task == "multilabel":
-                probs = torch.sigmoid(logits)
-
-                # stepごとに閾値を計算して正解率とf1を算出
-                # 煩雑なため，あまり参考にならない可能性あり
-                best_th_list = self.return_best_f1_threshold(labels.detach(), probs.detach())
-                preds = probs > torch.tensor(best_th_list, device=self.device)
-                self.val_accuracy(preds, labels)
-                self.val_f1(preds, labels)
-                
-            elif self.classification_task in ("multiclass", "binaryclass"):
-                probs = torch.softmax(logits, dim=-1)
-                pred_classes  = probs.argmax(dim=-1) # (B,T)
-                label_classes = labels.argmax(dim=-1).long()
-                
-                self.val_accuracy(pred_classes, label_classes)
-                self.val_f1(pred_classes, label_classes)
-                
-                # 既存の症状別F1, event評価に渡す形式へ戻す(per_class_metrics算出用)
-                # C次元については，予測クラスの位置だけを1にし，それ以外は0にする
-                preds = F.one_hot(pred_classes,
-                                  num_classes=logits.shape[-1],
-                                  ) # (B, T, C) bool()で1をTrue, 0をFalseに変換
-                                            # pred_classes時点では，任意の数字が振られているため
+                preds = torch.sigmoid(logits) > 0.5 # ダミースコア
                 
             self.log("val/loss", loss, prog_bar=True, on_epoch=True)
-            self.log("val/acc", self.val_accuracy, prog_bar=True, on_epoch=True) # 
-            self.log("val/f1", self.val_f1, prog_bar=True, on_epoch=True)
-            self._update_per_class_metrics(preds, labels, step_type)
+            # self.log("val/acc", self.val_accuracy, prog_bar=True, on_epoch=True) # 
+            # self.log("val/f1", self.val_f1, prog_bar=True, on_epoch=True)
+            # self._update_per_class_metrics(preds, labels, step_type)
             
         elif step_type == "test":
             if self.classification_task == "multilabel":
@@ -1277,24 +1232,8 @@ class FrameLevelAudioClassificationModule(BaseModule):
         if self.classification_task == "multilabel":
             self.val_labels.append(outputs["labels"].detach())
             self.val_probs.append(torch.sigmoid(outputs["logits"]).detach())
-        elif self.classification_task in ("multiclass", "binaryclass"):
-            self.val_labels.append(outputs["labels"].detach())
-            self.val_probs.append(outputs["preds"].detach())
+            
         else: raise ValueError("予期しないtask名です")
-        
-        # event-based metrics
-        val_counts = event_based_f1(preds=outputs["preds"],
-                                    labels=outputs["labels"],
-                                    label_names=self.label_names,
-                                    iou_threshold=self.iou_threshold)
-        
-        # ここから下は不要説
-        # 検証データの時点でevent-f1は求める必要なし．閾値処理が複雑であるため
-        for c, label in enumerate(self.label_names):
-            self.event_metrics["val"][label]["tp"] += val_counts[label]["tp"]
-            self.event_metrics["val"][label]["fp"] += val_counts[label]["fp"]
-            self.event_metrics["val"][label]["fn"] += val_counts[label]["fn"]
-
         return outputs
 
     def on_validation_epoch_end(self):
@@ -1307,22 +1246,20 @@ class FrameLevelAudioClassificationModule(BaseModule):
             preds = probs > torch.tensor(self.best_thresholds, device=self.device)
             if self.do_median_filter == True:
                 self.window_dict = make_filter_list(preds, labels, self.label_names, self.iou_threshold)
-                preds = self.apply_median_filter(preds, self.window_dict)
-        elif self.classification_task in ("multiclass", "binaryclass"):
-            preds = probs # int型のone-hot vector
+                preds = self.apply_median_filter(preds, self.window_dict) # (B, T, C)
         else: raise ValueError("予期しないtask名です．")
-        
-        # 全バッチを集計したスコアを算出
-        if self.classification_task in ("multiclass", "binaryclass"):
-            self.val_epoch_accuracy(preds.long().argmax(dim=-1), labels.argmax(dim=-1).long()) #(B,T,C)->(B,T)
-        else: self.val_epoch_accuracy(preds, labels)
-        
+
+        self.val_epoch_accuracy(preds, labels)
         self.val_epoch_f1(preds, labels)
         self.log("val/epoch_acc", self.val_epoch_accuracy, prog_bar=True, on_epoch=True)
         self.log("val/epoch_f1", self.val_epoch_f1, prog_bar=True, on_epoch=True)
+        self._update_per_class_metrics(preds, labels, "val")
         
         # calc event-based score
-        results = self._compute_event_f1("val")
+        results = event_based_f1(preds=preds,
+                                 labels=labels,
+                                 label_names=self.label_names,
+                                 iou_threshold=self.iou_threshold)
         for label in self.label_names:
             f1 = results[label]["f1"]
             self.log(f"val/event_f1_{label}",
@@ -1431,7 +1368,11 @@ class FrameLevelAudioClassificationModule(BaseModule):
             best_th.append(best_threshold)
         return best_th
 
-    def _update_per_class_metrics(self, preds, labels, step_type):
+    def _update_per_class_metrics(self, 
+                                  preds: torch.Tensor, 
+                                  labels: torch.Tensor, 
+                                  step_type: str,
+                                  ):
             """Helper method to update per-class metrics
             フレームレベル用
             元実装では，正解ラベルに陽性が入っていないものは評価から外す実装をしているが，これはおそらく不適切だろう"""
@@ -1497,8 +1438,8 @@ class FrameLevelAudioClassificationModule(BaseModule):
 class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
     def __init__(self,
                  config: AudioModelConfig,
-                 binary_checkpoint_path,
-                 multiclass_checkpoint_path,
+                 clip_checkpoint_path,
+                 frame_checkpoint_path,
                  multilabel_checkpoint_path,
                  train_fronted: bool = False, # 前段モデルのclassifierを学習させるか
                  ):
