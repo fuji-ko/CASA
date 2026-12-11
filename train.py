@@ -26,6 +26,8 @@ false時：--no-dataset_do_single_label
 
 
 GPU指定時: CUDA_VISIBLE_DEVICES=1
+codexサーバ状況確認：ps -eo pid,ppid,lstart,args | grep '[c]odex'
+
 """
 def parse_args():
     parser = argparse.ArgumentParser(description="Train a stuttering detection model")
@@ -35,7 +37,6 @@ def parse_args():
     parser.add_argument('--dataset_label', type=str, default=None, help='Label to use for upsampling')
     parser.add_argument('--dataset_sampling_rate', type=int, default=16000, help='Sampling rate for audio')
     parser.add_argument('--dataset_symptom_names', type=str, nargs="+", default=['P', 'B', 'SR', 'ISR', 'MUR'])
-    parser.add_argument('--dataset_do_single_label', action=argparse.BooleanOptionalAction, default=False, help='if you load val and test loader, select single annotation label')
     parser.add_argument('--dataset_do_speaker_adaptation', action=argparse.BooleanOptionalAction, default=False, help="この設定を有効にした場合，テストデータの各話者クリップからランダムに10%づつ取り出し学習データに加える")
     
     # audio model arguments
@@ -51,7 +52,7 @@ def parse_args():
     parser.add_argument('--audio_architecture', type=str, default="lstm_multihead", choices=["lstm_singlehead", "lstm_multihead", "ensamble_transformer", "ensamble_linear", "ensamble_lstm"], help="classifierに用いるアーキテクチャタイプを指定")
     parser.add_argument('--audio_classification_task', type=str, default="multilabel", choices=["multilabel", "multiclass", "binaryclass"], help="分類タスクの手法を指定")
     parser.add_argument('--audio_finetuned_model_path', type=str, default=None, help="fine-tuningしたextractorやclassifierを用いる場合，読み込み先のモデルパスを指定．")
-    parser.add_argument("--audio_output_classifier_layer", type=int, default=0, help="ensambleモデル学習時に，前段モデルから引っ張ってくる層番号を指定.0はclassifier headの最初のLinear層, 4を指定すると，logits前のlinear層が返される.")
+    parser.add_argument("--audio_output_classifier_layer", type=int, default=4, choices=[0,4], help="ensambleモデル学習時に，前段モデルから引っ張ってくる層番号を指定.0はclassifier headの最初のLinear層, 4を指定すると，logits前のlinear層が返される.")
     parser.add_argument("--audio_fusion_extractor_output", type=str, default="last_layer", choices=["last_layer", "hconv"], help="extractorのtransformer出力の統合方法")
     parser.add_argument("--audio_classifier_output_dim", type=int, default=6, choices=[6, 5, 1], help="分類器から出力されるクラス数を決定：吃音ありなしは1, 5症状のみの分類は5, 5症状+anyは6を指定")
 
@@ -68,7 +69,7 @@ def parse_args():
     parser.add_argument('--seed', type=int, default=42, help='Random seed for training')
     parser.add_argument('--batch_size', type=int, default=32, help='Batch size for training')
     parser.add_argument('--num_workers', type=int, default=16, help='Number of workers for data loading')
-    parser.add_argument('--max_epochs', type=int, default=30, help='Maximum number of epochs for training')
+    parser.add_argument('--max_epochs', type=int, default=40, help='Maximum number of epochs for training')
     parser.add_argument('--gradient_clip_val', type=float, default=1.0, help='Gradient clipping value')
     parser.add_argument('--modality', type=str, choices=['audio', 'video', 'multimodal', 'exp_audio', 'finetune'], required=True, help='Modality to train on. if you use model contained exp dirctory, you chose "exp_audio".')
     parser.add_argument('--output_dir', type=str, default='output', help='Output directory for saving models and logs')
@@ -114,7 +115,7 @@ def main(args):
     checkpoint_callback = ModelCheckpoint(
         dirpath=os.path.join(config.output_dir, 'checkpoints'),
         filename='stuttering-{epoch:02d}-{val_f1:.2f}',
-        monitor='val/epoch_f1',
+        monitor='val/f1',
         mode='max',
         save_top_k=1
     )
@@ -128,7 +129,7 @@ def main(args):
     )
     
     early_stopping = EarlyStopping(
-        monitor='val/epoch_f1',
+        monitor='val/f1',
         patience=10,
         mode='max'
     )
@@ -214,7 +215,7 @@ def main(args):
     # Test
     trainer.test(model,
                  test_loader,
-                 ckpt_path="best") # 最初のModelCheckpoint=val/f1最大 が呼び出される.
+                 ckpt_path="best") # 最初のModelCheckpoint=val/epoch_f1最大 が呼び出される.
     
     # save exprience setup
     # output_path = Path(config.output_dir)
