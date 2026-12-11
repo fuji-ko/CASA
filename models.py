@@ -30,11 +30,18 @@ ARCHITECTURES = {
     "ensamble_lstm": LstmEnsambleHead,
 }
 
-def _masked_mean(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+def _masked_mean(hidden_states: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
     """Compute mean pooling with attention mask
     可変長の系列を，paddingを除外しながら1本のD次元ベクトルにする処理
-    paddingした部分は平均計算に含めない"""
+    paddingした部分は平均計算に含めない
+    hidden_states: (B, T, D)
+    attention_mask: (B, T)
+    output: (B, D)
+    """
     # Extend mask to same shape as hidden states
+    if attention_mask.shape != hidden_states.shape[:2]:
+        raise ValueError("maskとhidden_statesの入力長が一致していません．")
+    
     mask = attention_mask.unsqueeze(-1).expand(hidden_states.size())
     masked_sum = torch.sum(hidden_states * mask, dim=1)
     mask_sum = torch.sum(mask, dim=1)
@@ -667,6 +674,15 @@ class Sep28kAudioClassificationModule(BaseModule):
             for param in self.backbone.encoder.layers[layer_id].parameters():
                 param.requires_grad = True
 
+    # WavLMのパラメータが凍結されている場合，WavLMをevalモードにする
+    def train(self, mode=True):
+        super().train(mode)
+        
+        if not any(p.requires_grad for p in self.backbone.parameters()):
+            self.backbone.eval()
+            
+        return self
+
     def forward(
         self, 
         input_values: torch.Tensor,
@@ -707,7 +723,7 @@ class Sep28kAudioClassificationModule(BaseModule):
         
         # pooling
         if attention_mask is not None:
-            pooled = self._masked_mean(logits, attention_mask)
+            pooled = _masked_mean(logits, attention_mask)
         else:
             pooled = logits.mean(dim=1) # (B, C)
         
@@ -774,7 +790,6 @@ class Sep28kAudioClassificationModule(BaseModule):
     
     def _update_per_class_metrics(self, preds, labels, step_type):
             """Helper method to update per-class metrics
-            フレームレベル用
             元実装では，正解ラベルに陽性が入っていないものは評価から外す実装をしているが，これはおそらく不適切だろう"""
 
             for i, label in enumerate(self.label_names):
@@ -833,6 +848,60 @@ class Sep28kAudioClassificationModule(BaseModule):
             prepared_inputs["attention_mask"] = inputs["attention_mask"].to(self.device)
             
         return prepared_inputs
+
+class AS70AudioClassificationModule(Sep28kAudioClassificationModule):
+    """as70使用時のモデル"""
+    def __init__(self, config: AudioModelConfig):
+        # 今回の実装はマルチラベルかつwavlmのみ許容する
+        if config.feature_extractor != "wavlm":
+            raise ValueError("wavlm以外は受け付けていません")
+        if config.classification_task != "multilabel":
+            raise ValueError("multilabel以外は受け付けていません")
+        super().__init__(config)
+
+    def forward(self,
+                input_values: torch.Tensor,
+                attention_mask: Optional[torch.Tensor] = None,
+                ) -> Dict[str, torch.Tensor]:
+        
+        outputs = self.backbone(input_values=input_values,
+                                attention_mask=attention_mask,
+                                output_hidden_states=True
+        )
+        hidden_states = outputs.last_hidden_state
+
+        if self.fusion_extractor_output == "last_layer":
+            # last_layerの場合，extractorの最終層のtransformerからの出力を採用
+            hidden_states = outputs.last_hidden_state  # (B, T, D)
+            
+        elif self.fusion_extractor_output == "hconv":
+            # 全出力をhcovを用いて1出力に統合
+            stacked_hs = torch.stack(outputs.hidden_states, dim=0) # L*(B,T,D)のタプル -> (L, B, T, D)
+            hidden_states = self.hconv(stacked_hs) # (B, T, D)
+
+        # WavLMの畳み込みによる長さの変化を反映
+        # attention_mask(音声長のマスク)->feature_mask(フレーム長のマスク)へ変換
+        feature_mask = None
+        if attention_mask is not None:
+            feature_mask = self.backbone._get_feature_vector_attention_mask(
+                hidden_states.shape[1], # mask全体の長さ，つまり音声の最大長
+                attention_mask, # 音声の有効長が0or1で格納
+            ) # (B,T)
+
+        # LSTMにはフレーム単位のmaskを渡す
+        logits = self.prediction_model(hidden_states, attention_mask=feature_mask)
+
+        # pooling
+        if feature_mask is not None:
+            pooled = _masked_mean(logits, feature_mask)
+        else:
+            pooled = logits.mean(dim=1)
+
+        return {
+            "logits": logits,
+            "pooled_output": pooled,
+            "hidden_states": outputs.hidden_states
+        }
 
     
 class FrameLevelAudioClassificationModule(BaseModule):
@@ -911,62 +980,18 @@ class FrameLevelAudioClassificationModule(BaseModule):
         
         # finetuned checkpoint activate to classifier model
         if config.finetuned_model_path is not None:
-        #     print("used finetuned model to classifier.")
-        #     if self.classification_task in ("multiclass", "binaryclass"):
-        #         prediction_state = {
-        #             key.removeprefix("prediction_model."): value
-        #             for key, value in state.items()
-        #             if key.startswith("prediction_model.")
-        #         }
-        #         if not prediction_state:
-        #             raise ValueError("prediction_modelの重みが見つかりません")
-                
-        #         # 最終Linear層だけ除外
-        #         # SEP28kとCASAではlogits次元が異なるため
-        #         excluded_keys = {
-        #             "classifier.4.weight",
-        #             "classifier.4.bias",
-        #         }
-        #         prediction_state = {
-        #             key: value
-        #             for key, value in prediction_state.items()
-        #             if key not in excluded_keys
-        #         }
-        #         result = self.prediction_model.load_state_dict(
-        #             prediction_state,
-        #             strict=False,
-        #         )
-        #         print("loaded fintuned classifier model.")
-                
-        #         # 意図した最終層以外にも不足，余分なキーがないか確認
-        #         if (
-        #             set(result.missing_keys) != excluded_keys
-        #             or result.unexpected_keys
-        #         ):
-        #             raise RuntimeError(f"想定外の重み不一致: {result}")
-
-            
-        #         # HConvを使用する場合は、その重みも転用する
-        #         if self.fusion_extractor_output == "hconv":
-        #             hconv_state = {
-        #                 key.removeprefix("hconv."): value
-        #                 for key, value in state.items()
-        #                 if key.startswith("hconv.")
-        #             }
-
-        #             if not hconv_state:
-        #                 raise ValueError(
-        #                     "転用元のチェックポイントにHConvの重みが見つかりません"
-        #                 )
-
-        #             self.hconv.load_state_dict(hconv_state, strict=True)
-                
             if self.classification_task == "multilabel":
-                # stateはbackboneに取得したcheckpoint["state_dict"]を使用
-                self.load_casa_multihead_weights(
-                    prediction_model=self.prediction_model,
-                    checkpoint_state=state,
-                )
+                if os.path.basename(config.finetuned_model_path).split("-")[0] == "sep28k":
+                    self.load_sep28k_multihead_weights(
+                        prediction_model=self.prediction_model,
+                        checkpoint_state=state,
+                    )
+                else: # casaを用いた場合
+                    # stateはbackboneに取得したcheckpoint["state_dict"]を使用
+                    self.load_casa_multihead_weights(
+                        prediction_model=self.prediction_model,
+                        checkpoint_state=state,
+                    )
                 
             
         self.print_trainable_parameters()
@@ -1251,8 +1276,8 @@ class FrameLevelAudioClassificationModule(BaseModule):
 
         self.val_epoch_accuracy(preds, labels)
         self.val_epoch_f1(preds, labels)
-        self.log("val/epoch_acc", self.val_epoch_accuracy, prog_bar=True, on_epoch=True)
-        self.log("val/epoch_f1", self.val_epoch_f1, prog_bar=True, on_epoch=True)
+        self.log("val/acc", self.val_epoch_accuracy, prog_bar=True, on_epoch=True)
+        self.log("val/f1", self.val_epoch_f1, prog_bar=True, on_epoch=True)
         self._update_per_class_metrics(preds, labels, "val")
         
         # calc event-based score
@@ -1273,19 +1298,20 @@ class FrameLevelAudioClassificationModule(BaseModule):
         """validation_epoch終了後に呼び出される"""
         print("debag: loaded on_save_checkpoint")
         super().on_save_checkpoint(checkpoint)
-        if self.classification_task == "multilabel" and self.do_median_filter == True:
-            checkpoint["median_k"] = self.window_dict
         if self.classification_task == "multilabel":
             checkpoint["best_thresholds"] = self.best_thresholds
-        
+            if self.do_median_filter == True:
+                checkpoint["median_k"] = self.window_dict
+
     def on_load_checkpoint(self, checkpoint):
         """test開始時に呼び出される"""
         print(f"debag: loaded on_load_checkpoint")
         super().on_load_checkpoint(checkpoint)
-        if self.classification_task == "multilabel" and self.do_median_filter == True:
-            self.window_dict = checkpoint["median_k"]
         if self.classification_task == "multilabel":
             self.best_thresholds = checkpoint["best_thresholds"]
+            if self.do_median_filter == True:
+               self.window_dict = checkpoint["median_k"]
+
     
     def test_step(self, batch, batch_idx):
         outputs = self._common_step(batch, batch_idx, "test")
@@ -1440,7 +1466,6 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
                  config: AudioModelConfig,
                  clip_checkpoint_path,
                  frame_checkpoint_path,
-                 multilabel_checkpoint_path,
                  train_fronted: bool = False, # 前段モデルのclassifierを学習させるか
                  ):
         # アンサンブルモデルの後段を定義
@@ -1448,25 +1473,20 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
         self.train_fronted = train_fronted
         hidden_size = self.backbone.config.hidden_size
         output_layer = config.output_classifier_layer
+        # label_names = config.label_names
         
         frontends_definitions = [ # list[tuple]
             (
-                "binary",
-                binary_checkpoint_path,
-                LSTMSingleHead,
-                ["any", "no-stutter"],
-            ),
-            (
-                "multiclass",
-                multiclass_checkpoint_path,
-                LSTMSingleHead,
-                ["P", "B", "SR", "ISR", "MUR", "no-stutter", "other"],
-            ),
-            (
-                "multilabel",
-                multilabel_checkpoint_path,
+                "clip_multilabel",
+                clip_checkpoint_path,
                 LSTMMultiHead,
-                ["P", "B", "SR", "ISR", "MUR", "any"],
+                self.label_names,
+            ),
+            (
+                "frame_multilabel",
+                frame_checkpoint_path,
+                LSTMMultiHead,
+                self.label_names,
             ),
         ]
         
@@ -1595,7 +1615,7 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
             
         # select classification model
         if config.architecture == "ensamble_transformer":
-            if feature_size == 15: # 後段linear使用時
+            if feature_size == 12: # 後段linear使用時
                 nhead = 1
             else: nhead=8
             
@@ -1668,8 +1688,6 @@ class EnsambleAudioClassificationModule(FrameLevelAudioClassificationModule):
                     features.append(head(lstm_features))
             
             combined_features = torch.cat(features, dim=-1) # (B, T, D*3)
-            print(combined_features.shape)
-            sys.exit()
             
         # features = self.feature_projection(combined_features) # (B, T, 1024)
         
@@ -1966,9 +1984,8 @@ def prep_model(config: TrainingConfig) -> BaseModule:
             if config.audio_model_config.architecture.split("_")[0] == "ensamble": # ensambleはarchitectureで指定
                 return EnsambleAudioClassificationModule(
                     config.audio_model_config,
-                    binary_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_binaryclass_hconv/checkpoints/stuttering-epoch=04-val_f1=0.00.ckpt",
-                    multiclass_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_multiclass_hconv/checkpoints/stuttering-epoch=16-val_f1=0.00.ckpt",
-                    multilabel_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/wavlm_multilabel/checkpoints/stuttering-epoch=10-val_f1=0.00.ckpt",
+                    clip_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/exp_20261125/clip_level_classification/6types/checkpoints/stuttering-epoch=04-val_loss=0.00.ckpt",
+                    frame_checkpoint_path="/work/abelab5/k_fuji/CASA/exp/HConv/exp_20261125/frame_level_classification/6types/checkpoints/stuttering-epoch=08-val_loss=0.00.ckpt",
                     train_fronted=False,
                                                          )
             
@@ -1985,6 +2002,8 @@ def prep_model(config: TrainingConfig) -> BaseModule:
             config.audio_model_config.label_names = ['SoundRep', 'WordRep', 'Prolongation', 'Block', 'Interjection', "any"]
             if config.audio_model_config.architecture.split("_")[0] == "ensamble":
                 return Sep28kAudioClassificationModule(config.audio_model_config) # 一応
+            elif config.dataset_config.name == "as70":
+                return AS70AudioClassificationModule(config.audio_model_config)
         elif config.audio_model_config.classification_task == "multiclass":
             config.audio_model_config.label_names = ["SoundRep", "WordRep", "Prolongation", "Block", "Interjection", "no-stutter", "other"]
         elif config.audio_model_config.classification_task == "binaryclass":

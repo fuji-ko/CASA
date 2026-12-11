@@ -1,6 +1,7 @@
 import os
 import torch
 from torch import nn
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 class LSTMSingleHead(nn.Module):
     def __init__(self, hidden_size, label_names, dropout):
@@ -55,17 +56,54 @@ class LSTMMultiHead(nn.Module):
                 nn.Linear(hidden_size // 2, 1)  # Binary classification for each label
             )
         
-    def forward(self, hidden_states):
-        # logits: (B, T, num_labels)を返す
-        # multi head
+    def forward(self, hidden_states, attention_mask=None):
+        """
+        multi head
+        logits: (B, T, num_labels)を返す
+        hidden_states: (B, T, D)
+        attention_mask: (B, T)
+        有効フレーム=1, 末尾のpadding=0
+        """
+        if attention_mask is None:
+            lstm_outputs, _ = self.lstm(hidden_states)
+        else:
+            if attention_mask.shape != hidden_states.shape[:2]:
+                raise ValueError("attention_maskとhidden_statesのshapeが一致していません.")
+
+            mask = attention_mask.to(device=hidden_states.device, dtype=torch.bool) # boolに変換
+            lengths = mask.sum(dim=1)
+
+            if (lengths == 0).any():
+                raise ValueError("有効フレームが0の音声があります")
+
+            # packは，先頭から有効フレームが連続する右paddingを想定
+            expected_mask = (
+                torch.arange(hidden_states.size(1), device=hidden_states.device).unsqueeze(0)
+                < lengths.unsqueeze(1)
+            )
+            if not torch.equal(mask, expected_mask):
+                raise ValueError("attention_maskは右paddingにしてください")
+
+            packed = pack_padded_sequence(hidden_states, 
+                                          lengths=lengths.cpu(),
+                                          batch_first=True,
+                                          enforce_sorted=False
+                                          )
+
+            packed_outputs, _ = self.lstm(packed)
+            lstm_outputs, _ = pad_packed_sequence(
+                packed_outputs,
+                batch_first=True,
+                total_length=hidden_states.size(1)
+            )
+
+            # logits = torch.cat([self.classifier[label](lstm_outputs) for label in self.label_names], dim=2)
         logits = {}
-        lstm_outputs, _ = self.lstm(hidden_states)
         for label, head in self.classifier.items():
             logits[label] = head(lstm_outputs) # (B, T, 1)
         # Convert logits to a single tensor
         logits = torch.cat([logits[label] for label in self.label_names], dim=2) # Cを1から5に連結, (B,T,C)
         return logits
-    
 
 class TransformerEncoder(nn.Module):
     def __init__(self, hidden_size, label_names, dropout, nhead=8):

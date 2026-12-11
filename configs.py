@@ -5,12 +5,12 @@ from typing import List, Optional
 
 @dataclass
 class DatasetConfig:
-    root: str = 'data/clips'
+    root: str = 'data/clips' # 指定してあるのはデフォルト値
+    name: str = "sep28k"
     annotator: str = 'A1'
     sampling_rate: int = 16000
     label: str = None
     symptom_names = ["P", "B", "SR", "ISR", "MUR"]
-    do_single_label: bool = False # valとtestで単ラベル分類を実行
     do_speaker_adaptation: bool = False
     
 
@@ -19,7 +19,7 @@ class DatasetConfig:
 class BaseModelConfig:
     num_labels: int = 9
     dropout: float = 0.3
-    learning_rate: float = 5e-5
+    learning_rate: float = 1e-5
     weight_decay: float = 0.01
     scheduler_eta_min: float = 1e-6
     label_names: List[str] = field(default_factory=lambda: ["SR", "ISR", "MUR", "P", "B", "V", "FG", "HM", "ME"])
@@ -27,8 +27,8 @@ class BaseModelConfig:
 
 @dataclass
 class AudioModelConfig(BaseModelConfig):
-    feature_extractor: str = "wav2vec2"
-    pretrained_model_name: str = "facebook/wav2vec2-base-960h"
+    feature_extractor: str = "wavlm"
+    pretrained_model_name: str = "microsoft/wavlm-large"
     finetuned_model_path: str = None
     freeze_encoder: bool = True
     freeze_feature_extractor: bool = True
@@ -36,10 +36,10 @@ class AudioModelConfig(BaseModelConfig):
     scheduler_warmup_steps: int = 0
     iou_threshold: int = 0.5
     classification_task: str = "multilabel"
-    architecture: str = "LSTMSingleHead"
+    architecture: str = "LSTMMultiHead"
     do_median_filter: bool = True
     output_classifier_layer: int = 0
-    fusion_extractor_output: str="last_layer"
+    fusion_extractor_output: str="hconv"
     classifier_output_dim: int = 6
     loss_weights: List[float] = field(default_factory=lambda: [
         # 0.9,  # SR

@@ -10,6 +10,7 @@ from configs import TrainingConfig, DatasetConfig
 import h5py
 from sklearn.utils import resample
 from transformers import Wav2Vec2Config, WavLMConfig
+from torch.nn.utils.rnn import pad_sequence
 
 class BaseDataset(Dataset):
     """Base dataset class with common functionality for all modalities"""
@@ -111,7 +112,7 @@ class AudioDataset(BaseDataset):
                  **kwargs):
         
         self.target_sampling_rate = sampling_rate
-        super().__init__(root, annotator, split, label)
+        super().__init__(root, annotator, split, label) # super().__init__は親クラスの__init__関数を実行させる関数
         self.classifier_output_dim = classifier_output_dim
     
     def __getitem__(self, idx):
@@ -167,9 +168,7 @@ class AudioDataset(BaseDataset):
         
 class Sep28kAudioDataset(Dataset):
     def __init__(self,
-                 root,
                  split,
-                 label,
                  sampling_rate,
                  classification_task,
                  **kwargs,
@@ -178,19 +177,16 @@ class Sep28kAudioDataset(Dataset):
         if split == "val":
             split = "dev"
 
-        self.root = root
         self.split = split
-        self.label = label
         self.sampling_rate = sampling_rate
         self.label_path = "/work/abelab5/k_fuji/ml-stuttering-events-dataset-extended/SEP-28k-Extended_clips.csv"
         self.classification_task = classification_task
         self.symptom_names = ["SoundRep", "WordRep", "Prolongation", "Block", "Interjection"]
-        
         self.data_df = self.prep_df()
-        self.show = self.data_df["Show"]
-        self.epid = self.data_df["EpId"]
-        self.clipid = self.data_df["ClipId"]
-        self.labels = "Prolongation,Block,SoundRep,WordRep".split(",")
+        # self.show = self.data_df["Show"]
+        # self.epid = self.data_df["EpId"]
+        # self.clipid = self.data_df["ClipId"]
+        # self.labels = "Prolongation,Block,SoundRep,WordRep".split(",")
     
     def prep_df(self):
         """正解クリップの前処理"""
@@ -322,6 +318,99 @@ class Sep28kAudioDataset(Dataset):
             **label,
         }
 
+class AS70Dataset(BaseDataset):
+    def __init__(self, split, sampling_rate, **kwargs,):
+
+        self.split = split
+        self.sampling_rate = sampling_rate
+        self.clip_dir = "/work/abelab5/k_fuji/AS-70/clip_sentence"
+        self.label_dir = "/work/abelab5/k_fuji/AS-70/label" # 話者ごとのlabelが格納されたディレクトリ
+        self.labels = ["SoundRep", "WordRep", "Prolongation", "Block", "Interjection"]
+        self.split_file = "/work/abelab5/k_fuji/AS-70/level_split.json"
+        self.data_df = self.prep_df()
+        
+    def prep_df(self):
+        import json
+        dfs = []
+        # セットごとの話者情報が入ったisonファイルの読み込み
+        with open(self.split_file, "r", encoding="utf-8") as f:
+            split_dict = json.load(f)
+        
+        if self.split == "train":
+            # trainでは，test話者もtrain話者に含める
+            train_speakers = [speaker for splits in split_dict.values() for speaker in splits["train"]]
+            test_speakers = [speaker for splits in split_dict.values() for speaker in splits["test"]]
+            train_speakers.extend(test_speakers)
+            for speaker in train_speakers:
+                df = pd.read_csv(os.path.join(self.label_dir, f"{speaker}.csv"))
+                dfs.append(df)
+            
+        elif self.split == "val":
+            val_speakers = [speaker for splits in split_dict.values() for speaker in splits["dev"]]
+            for speaker in val_speakers:
+                df = pd.read_csv(os.path.join(self.label_dir, f"{speaker}.csv"))
+                dfs.append(df)
+        
+        else: raise ValueError("AS70ではテストは行いません")
+        
+        combined_df = pd.concat(dfs, ignore_index=True)
+        return combined_df
+    
+    def read_wav(self, wav_path: str) -> Dict[str, torch.Tensor]:
+        """Load all features for a clip_id from wav_dir"""
+        features = {}
+        wav, sr = sf.read(wav_path, dtype="float32")
+        
+        if wav.size == 0:
+            raise ValueError(f"0サンプルの音声です: {wav_path}")
+        
+        if wav.ndim != 1:
+            raise ValueError("モノラル音声を指定してください")
+
+        if sr != self.sampling_rate:
+            raise ValueError("sampling_rateが異なります")
+        
+        features["input_values"] = torch.from_numpy(wav).unsqueeze(0) #要検討
+        return features
+        
+    def process_label(self, clip_data):
+        # 同様のものを使用
+        return super().process_label(clip_data)
+    
+    def __len__(self) -> int:
+        return len(self.data_df)
+    
+    def get_item_paths(self, wavid, clipid):
+        speaker = f"{int(wavid):04d}"
+        
+        return {"audio": os.path.join(self.clip_dir, speaker,f"{speaker}_{int(clipid)}.wav")}
+    
+    def extract_audio_features(self, path) -> torch.Tensor:
+        """音声ファイルが存在する場合，0サンプルでない方のpathから音声を抽出する"""
+        """音声ファイルが存在しない場合はエラーを返す"""
+        if not os.path.isfile(path):
+            raise ValueError("音声ファイルが存在しません.")
+
+        audio = self.read_wav(path)
+        # values = audio["input_values"]  # (1, サンプル数)
+        return audio
+
+
+    def __getitem__(self, idx):
+        clip_data = self.data_df.iloc[idx]
+        
+        wavid = clip_data["WavId"] # str
+        clipid = clip_data["ClipId"] # str
+
+        path = self.get_item_paths(wavid, clipid)
+        
+        audio = self.extract_audio_features(path["audio"])
+        label = self.process_label(clip_data)
+        return {
+            "clip_id": f"{int(wavid):04d}_{int(clipid)}",
+            "audio_inputs": audio, # dict[str, tensor]
+            **label,
+        }
     
 class FrameLevelAudioDataset(AudioDataset):
     def __init__(self, 
@@ -331,7 +420,6 @@ class FrameLevelAudioDataset(AudioDataset):
                  sampling_rate = 16000,
                  split = "train", 
                  label = None,
-                 do_single_label = False,
                  do_speaker_adaptation = False,
                  classification_task = "multilabel",
                  feature_extractor: str = "wav2vec2",
@@ -353,13 +441,6 @@ class FrameLevelAudioDataset(AudioDataset):
             self.labels = ['P', 'B', 'SR', 'ISR', 'MUR', 'no-stutter', 'other']
         if self.classification_task == "binaryclass":
             self.labels = ["any", "no-stutter"]
-            
-        self.do_single_label = do_single_label
-        if self.do_single_label == True:
-            print("used do_single_label")
-            self.data_df = self.prep_df_single()
-            self.clips = self.data_df['clip_id'].reset_index(drop=True)
-        else: print("not used do_single_label")
 
         # _getitem_で重複して行を取得しないために，clipsは一意な行のみを取得している
         self.clips = (self.data_df["clip_id"].drop_duplicates().reset_index(drop=True))
@@ -373,44 +454,6 @@ class FrameLevelAudioDataset(AudioDataset):
             return df
         
         if self.label:
-    
-            df_majority = df[df[self.label]==0]
-            df_minority = df[df[self.label]==1]
-
-            df_minority_upsampled = resample(df_minority,
-                                                replace=True,    
-                                                n_samples=len(df_majority),    
-                                                random_state=42)
-            df_upsampled = pd.concat([df_majority, df_minority_upsampled])
-            df_upsampled = df_upsampled.sample(frac=1, random_state=42).reset_index(drop=True)
-
-            return df_upsampled
-        else:
-            return df
-        
-        
-    def prep_df_single(self):
-        # prep_dfに単ラベル分類を行う際の処理を追加
-        # 行単位でparseし，症状が一種類かどうかを判定
-        
-        
-        if self.classification_task == "multiclass" or self.classification_task == "binaryclass":
-            raise ValueError("multiclass分類タスクでは，複数ラベルデータを引き受けるのが前提のため，prep_df_singleを用いるのは適切ではありません．")
-        
-        label_path = os.path.join(self.root, "labels", f"{self.annotator}.csv")
-        df = pd.read_csv(label_path)
-        # 任意のsplitのデータのみを取り出してラベルを取り出す
-        df = df[df['split'] == self.split].reset_index(drop=True)
-        
-        if (self.split == "test") or (self.split == "val") or (self.split == "train"):
-            label_list = [label for label in self.labels if label != "any"] # "any"のみを除外
-            single_label_df = df[
-                df[label_list].sum(axis=1) == 1
-            ]
-            return single_label_df
-        
-        if self.label: # 単ラベル分類時
-            # labelがtrainで定義されてない場合は遷移しない
     
             df_majority = df[df[self.label]==0]
             df_minority = df[df[self.label]==1]
@@ -684,10 +727,14 @@ def prep_dataset(config: DatasetConfig,
                                       pretrained_model_name=pretrained_model_name
                                       )
     elif modality == "pretrain":
-        return Sep28kAudioDataset(**vars(config),
-                                  classification_task=classification_task,
-                                  split=split,
-                                  )
+        if config.name == "sep28k":
+            return Sep28kAudioDataset(**vars(config),
+                                    classification_task=classification_task,
+                                    split=split,
+                                    )
+        elif config.name == "as70":
+            return AS70Dataset(**vars(config), split=split)
+        
     elif modality == "video":
         return VideoDataset(**vars(config), split=split)
     elif modality == "multimodal":
@@ -709,6 +756,48 @@ def collate_fn(batch: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
             collated[key] = [item[key] for item in batch]
 
     return collated
+
+def collate_fn_variable(batch):
+    """可変長のデータをバッチ化する関数"""
+    # 各音声を(1, N) -> (N,)にする
+    waveforms = [item["audio_inputs"]["input_values"].squeeze(0) for item in batch]
+    lengths = torch.tensor([wav.shape[0] for wav in waveforms], dtype=torch.long)
+
+    #(B, バッチ内の最大サンプル数), 余った部分は0.0でパディングする
+    input_values = pad_sequence(waveforms, batch_first=True, padding_value=0.0)
+
+    # 実音声部分が1, padding部分を0にする
+    attention_mask = (torch.arange(input_values.shape[1]).unsqueeze(0) 
+                      < lengths.unsqueeze(1)
+    ).long()
+
+    result = {
+        "clip_id": [item["clip_id"] for item in batch],
+        "audio_inputs": {
+            "input_values": input_values.unsqueeze(1), # (B, 1, N)
+            "attention_mask": attention_mask # (B, N)
+        }
+    }
+
+    label_names = ["SoundRep", "WordRep", "Prolongation", "Block", "Interjection", "any"]
+    for name in label_names:
+        result[name] = torch.tensor([item[name] for item in batch], dtype=torch.float32)
+
+    return result
+# {
+#     "clip_id": [...],
+#     "audio_inputs": {
+#         "input_values": ...,    # (B, 1, N_max)
+#         "attention_mask": ...,  # (B, N_max)
+#     },
+#     "SoundRep": ...,      # (B,)
+#     "WordRep": ...,       # (B,)
+#     "Prolongation": ...,  # (B,)
+#     "Block": ...,         # (B,)
+#     "Interjection": ...,  # (B,)
+#     "any": ...,          # (B,)
+# }
+
 
 if __name__ == "__main__":
     from torch.utils.data import DataLoader
